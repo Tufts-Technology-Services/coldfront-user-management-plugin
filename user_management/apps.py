@@ -7,6 +7,7 @@ from django.apps import AppConfig
 from django.core.exceptions import ImproperlyConfigured
 
 from user_management.constants import (
+    ADMIN_GROUP_ATTRIBUTE_NAME,
     MANAGE_GROUPS_AT_PROJECT_LEVEL,
     UNIX_GROUP_ATTRIBUTE_NAME,
     USER_MANAGEMENT_CLIENT_PATH,
@@ -58,6 +59,7 @@ class UserManagementConfig(AppConfig):
         ]
         string_plugin_settings = [
             UNIX_GROUP_ATTRIBUTE_NAME,
+            ADMIN_GROUP_ATTRIBUTE_NAME,
             USER_MANAGEMENT_CLIENT_PATH,
         ]
 

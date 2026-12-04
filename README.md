@@ -31,6 +31,26 @@ When a user is added to a group that doesn't exist yet, the plugin creates it. B
 one whose name isn't lowercase: adding the user fails, as any other failure to add them does. Groups that
 already exist keep whatever case they have, and users are added to them as before.
 
+## Admin Groups
+
+With `MANAGE_GROUPS_AT_PROJECT_LEVEL=True`, a project can also have an **Admin Group** project
+attribute. Its PI and its Active Managers are kept in that group, as well as in the project's group;
+other members are only in the project's group. A project without the attribute is unaffected. The
+attribute type is created by this plugin's migration, named by `ADMIN_GROUP_ATTRIBUTE_NAME`
+(default `Admin Group`).
+
+- **Adding someone, changing their role or status, or changing the PI** queues
+  `user_management.tasks.sync_project_user_admin_group(project_pk, username)`, which adds an admin
+  and removes anyone else. Someone who's an admin of another Active project with the same Admin
+  Group stays in it.
+- **Setting a project's Admin Group** queues `user_management.tasks.sync_project_admin_group(project_pk)`,
+  which adds the PI and Managers. Members who aren't admins are listed in its result, not removed.
+- **`sync_project_users_from_external`** lists Admin Group members who aren't admins as
+  `admin_group_extras`. It never makes anyone a Manager, since that role gives approver rights.
+
+ColdFront sends no signal when a role or the PI changes, so these follow saves of `ProjectUser`,
+`Project` and `ProjectAttribute`. The plan is `docs/admin-group-plan.md`.
+
 ## Implementing a New Client
 
 To implement a new user management client, follow these steps:

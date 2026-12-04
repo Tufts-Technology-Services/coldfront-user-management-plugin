@@ -6,12 +6,13 @@ from pathlib import Path
 
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.db.models import Q
 
 from coldfront.core.allocation.models import Allocation
 from coldfront.core.project.models import Project, ProjectUser, ProjectUserRoleChoice, ProjectUserStatusChoice
 from coldfront.plugins.ldap_user_search.utils import LDAPUserSearch
 
-from .constants import UNIX_GROUP_ATTRIBUTE_NAME
+from .constants import ADMIN_GROUP_ATTRIBUTE_NAME, UNIX_GROUP_ATTRIBUTE_NAME
 from .user_management_client import UserManagementClient
 
 logger = logging.getLogger(__name__)
@@ -275,3 +276,36 @@ def get_project_group_members_from_external(project_pk):
     group_members = client.get_group_members(group)
     usernames.update(group_members)
     return group, usernames
+
+
+def get_admin_groups(project) -> set[str]:
+    """The project's Admin Group attribute values: none for a project without the attribute."""
+    return get_project_attribute_values_set(project, ADMIN_GROUP_ATTRIBUTE_NAME)
+
+
+def is_project_admin(project, user) -> bool:
+    """Whether `user` belongs in `project`'s Admin Group: they're its PI, or an Active Manager of it."""
+    if user.pk == project.pi_id:
+        return True
+    return ProjectUser.objects.filter(project=project, user=user, role__name="Manager", status__name="Active").exists()
+
+
+def collect_other_project_admin_groups(user, current_project_id) -> set[str]:
+    """The Admin Groups of the user's other Active projects in which they're an admin (PI or Active Manager).
+
+    Removing someone from a project's Admin Group leaves them in it when one of these is the same group.
+    """
+    admin_of = Q(pi=user) | Q(
+        projectuser__user=user, projectuser__role__name="Manager", projectuser__status__name="Active"
+    )
+    projects = (
+        Project.objects.filter(
+            admin_of, status__name="Active", projectattribute__proj_attr_type__name=ADMIN_GROUP_ATTRIBUTE_NAME
+        )
+        .exclude(pk=current_project_id)
+        .distinct()
+    )
+    groups = set()
+    for project in projects:
+        groups |= get_admin_groups(project)
+    return groups
