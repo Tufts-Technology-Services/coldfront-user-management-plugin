@@ -5,6 +5,7 @@ from django.views.decorators.http import require_GET, require_POST
 
 from coldfront.core.project.models import Project, ProjectUser
 
+from user_management.tasks import add_project_user_to_allocations
 from user_management.utils import (
     UserAccountDisabledError,
     UserNotInDirectoryError,
@@ -43,17 +44,19 @@ def get_group_members(request, project_id) -> list[str]:
 def add_group_members_from_external(request, project_id) -> list[str]:
     members = []
     group, ext_members = get_project_group_members_from_external(project_id)
-    project_users = ProjectUser.objects.filter(project_id=project_id, status__name="Active").distinct()
-    missing_members = ext_members - set(project_users.values_list("user__username", flat=True))
+    # as the sync: anyone without a current membership, including a Removed member, who is brought back
+    current = ProjectUser.objects.filter(project_id=project_id).exclude(status__name="Removed")
+    missing_members = ext_members - set(current.values_list("user__username", flat=True))
     project = Project.objects.get(pk=project_id)
     skipped = []
     for username in sorted(member for member in missing_members if member):
         try:
-            create_project_user_from_username(username, project, role="User", status="Active")
+            project_user = create_project_user_from_username(username, project, role="User", status="Active")
         except UserNotInDirectoryError:
             skipped.append({"username": username, "reason": "not in the directory"})
         except UserAccountDisabledError:
             skipped.append({"username": username, "reason": "account disabled"})
         else:
+            add_project_user_to_allocations(project_user.pk)
             members.append({"username": username})
     return JsonResponse({"members_added": members, "skipped": skipped, "group": group}, status=200)

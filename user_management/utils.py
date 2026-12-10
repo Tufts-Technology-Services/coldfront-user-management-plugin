@@ -275,6 +275,9 @@ def create_project_user_from_username(username, project, role="User", status="Ac
     Nor for an account the directory marks disabled (directory_account_disabled): it raises
     UserAccountDisabledError and creates nothing. Groups keep people who are no longer at the
     institution, whose disabled accounts are still in the directory.
+
+    Someone with a Removed membership of the project gets it back, with `role` and `status`: a
+    project has one row per person. A membership in any other status is returned as it is.
     """
     search = LDAPUserSearch("", "")
     results = search.search_a_user(username, "username_only")
@@ -293,9 +296,14 @@ def create_project_user_from_username(username, project, role="User", status="Ac
 
     pu_role = ProjectUserRoleChoice.objects.get(name=role)
     pu_status = ProjectUserStatusChoice.objects.get(name=status)
-    project_user, created = ProjectUser.objects.get_or_create(
-        user=user_obj, project=project, role=pu_role, status=pu_status
-    )
+    # one row per person and project: a Removed one is made current again, any other left as it is
+    project_user = ProjectUser.objects.filter(user=user_obj, project=project).select_related("status").first()
+    if project_user is None:
+        return ProjectUser.objects.create(user=user_obj, project=project, role=pu_role, status=pu_status)
+    if project_user.status.name == "Removed":
+        project_user.role = pu_role
+        project_user.status = pu_status
+        project_user.save()
     return project_user
 
 

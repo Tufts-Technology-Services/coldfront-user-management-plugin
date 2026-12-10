@@ -35,10 +35,17 @@ already exist keep whatever case they have, and users are added to them as befor
 
 `user_management.tasks.sync_project_users_from_external(project_pk)`, and
 `sync_all_project_users_from_external()` for every project, make the members of a project's group
-members of the project. Only someone with no membership of the project at all is added: a member
-marked Removed in ColdFront stays removed, even while still in the group. The superuser view
-`add_group_members_from_external` does the same for group members who aren't Active members. Both
-skip a group member, and list them in the result, when:
+current members of the project, so that ColdFront matches who has access. So does the superuser view
+`add_group_members_from_external`.
+
+- **Someone with no membership** is added, as a User (`added`).
+- **Someone marked Removed** is brought back: their membership is made Active again, as a User,
+  whatever role it had (`readded`). Approver rights are never given by the sync.
+- **A membership in any other status**, such as Pending - Remove, is left as it is.
+- **Each member added or brought back** becomes an Active user of the project's Active allocations
+  (`add_project_user_to_allocations`, which signals `allocation_activate_user`).
+
+A group member is skipped, and listed in the result, when:
 
 - the directory (`LDAP_USER_SEARCH_*`) has no account for them (`skipped`), such as a username read
   wrongly from the group;
@@ -52,8 +59,9 @@ project_attribute_value=None)` marks Removed
 the project memberships of people whose Active Directory accounts are disabled: Active members of
 projects that aren't Archived, with their memberships of that project's allocations. It also marks
 Removed a disabled person's allocation memberships on projects they were never a member of, or were
-removed from. It sends no signal, so their Grouper groups are left alone and no ticket is filed; the
-sync above won't add them back. The plan is `docs/disabled-accounts-plan.md`.
+removed from. It sends no signal, so their Grouper groups are left alone and no ticket is filed. The
+sync above won't add them back while their accounts are disabled; if an account is enabled again and
+its owner is still in the group, the sync brings them back. The plan is `docs/disabled-accounts-plan.md`.
 
 - **PIs are never removed**, only listed with their projects' enabled Managers.
 - **A removed Manager** is listed with the project's remaining enabled approvers (its PI, if

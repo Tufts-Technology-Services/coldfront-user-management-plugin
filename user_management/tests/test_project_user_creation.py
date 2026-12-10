@@ -7,6 +7,9 @@ more. Adding them created a ColdFront user with no name or email and made them a
 
 Groups also keep people who are no longer at Tufts, whose AD accounts are disabled but still there: the
 sync on 2026-11-09 made eight of them Active members. So a disabled account isn't added either.
+
+ColdFront should match who has access: an enabled group member marked Removed in ColdFront is made an
+Active member again, as a User, and new and returning members join the project's Active allocations.
 """
 
 import json
@@ -16,8 +19,10 @@ from unittest.mock import patch
 from django.contrib.auth.models import User
 from django.test import RequestFactory, TestCase
 
-from coldfront.core.project.models import ProjectUser
+from coldfront.core.allocation.models import AllocationStatusChoice, AllocationUser, AllocationUserStatusChoice
+from coldfront.core.project.models import ProjectUser, ProjectUserRoleChoice, ProjectUserStatusChoice
 from coldfront.core.test_helpers.factories import (
+    AllocationFactory,
     PAttributeTypeFactory,
     ProjectAttributeFactory,
     ProjectAttributeTypeFactory,
@@ -66,6 +71,33 @@ def make_choices():
     ProjectUserRoleChoiceFactory(name="User")
     ProjectUserStatusChoiceFactory(name="Active")
     ProjectUserStatusChoiceFactory(name="Removed")
+    # Allocation.add_user looks its status up
+    AllocationUserStatusChoice.objects.get_or_create(name="Active")
+
+
+def make_member(project, username, role="User", status="Removed"):
+    return ProjectUser.objects.create(
+        project=project,
+        user=UserFactory(username=username),
+        role=ProjectUserRoleChoice.objects.get_or_create(name=role)[0],
+        status=ProjectUserStatusChoice.objects.get_or_create(name=status)[0],
+    )
+
+
+def make_allocation(project, status="Active", members=()):
+    allocation = AllocationFactory(project=project, status=AllocationStatusChoice.objects.get_or_create(name=status)[0])
+    for user, member_status in members:
+        AllocationUser.objects.create(
+            allocation=allocation,
+            user=user,
+            status=AllocationUserStatusChoice.objects.get_or_create(name=member_status)[0],
+        )
+    return allocation
+
+
+def allocation_status(allocation, username):
+    found = AllocationUser.objects.filter(allocation=allocation, user__username=username).first()
+    return found.status.name if found else None
 
 
 def make_project_with_group(group):
@@ -113,6 +145,32 @@ class CreateProjectUserFromUsernameTests(TestCase):
             create_project_user_from_username("gone01", self.project)
 
         self.assertFalse(ProjectUser.objects.filter(project=self.project).exists())
+
+    def test_a_removed_member_is_made_active_again_as_a_user(self):
+        removed = make_member(self.project, "jdoe01", role="Manager", status="Removed")
+
+        project_user = create_project_user_from_username("jdoe01", self.project)
+
+        self.assertEqual(project_user.pk, removed.pk)
+        self.assertEqual((project_user.status.name, project_user.role.name), ("Active", "User"))
+        self.assertEqual(ProjectUser.objects.filter(project=self.project).count(), 1)
+
+    def test_a_removed_member_whose_account_is_disabled_stays_removed(self):
+        removed = make_member(self.project, "gone01", status="Removed")
+
+        with self.assertRaises(UserAccountDisabledError):
+            create_project_user_from_username("gone01", self.project)
+
+        removed.refresh_from_db()
+        self.assertEqual(removed.status.name, "Removed")
+
+    def test_a_member_who_isnt_removed_is_left_as_they_are(self):
+        manager = make_member(self.project, "jdoe01", role="Manager", status="Active")
+
+        project_user = create_project_user_from_username("jdoe01", self.project)
+
+        self.assertEqual(project_user.pk, manager.pk)
+        self.assertEqual((project_user.status.name, project_user.role.name), ("Active", "Manager"))
 
     def test_a_new_user_the_directory_knows_is_created_with_their_details(self):
         project_user = create_project_user_from_username("jdoe01", self.project)
@@ -199,6 +257,84 @@ class SyncProjectUsersFromExternalTests(TestCase):
         self.assertEqual(body["members_added"], [{"username": "jdoe01"}])
         self.assertEqual(body["skipped"], [{"username": "gone01", "reason": "account disabled"}])
         self.assertFalse(User.objects.filter(username="gone01").exists())
+
+    def test_brings_back_an_enabled_group_member_marked_removed(self):
+        project = make_project_with_group("lab_grp")
+        removed = make_member(project, "jdoe01", role="Manager", status="Removed")
+        self.put_in_group("lab_grp", "jdoe01")
+
+        result = sync_project_users_from_external(project.pk)
+
+        removed.refresh_from_db()
+        self.assertEqual((removed.status.name, removed.role.name), ("Active", "User"))
+        self.assertEqual(result["readded"], ["jdoe01"])
+        self.assertEqual(result["added"], [])
+        self.assertIn("brought back 1", result["message"])
+
+    def test_a_disabled_group_member_marked_removed_stays_removed(self):
+        project = make_project_with_group("lab_grp")
+        removed = make_member(project, "gone01", status="Removed")
+        self.put_in_group("lab_grp", "gone01")
+
+        result = sync_project_users_from_external(project.pk)
+
+        removed.refresh_from_db()
+        self.assertEqual(removed.status.name, "Removed")
+        self.assertEqual(result["disabled"], ["gone01"])
+        self.assertEqual(result["readded"], [])
+
+    def test_a_member_pending_removal_is_left_alone(self):
+        project = make_project_with_group("lab_grp")
+        pending = make_member(project, "jdoe01", status="Pending - Remove")
+        self.put_in_group("lab_grp", "jdoe01")
+
+        result = sync_project_users_from_external(project.pk)
+
+        pending.refresh_from_db()
+        self.assertEqual(pending.status.name, "Pending - Remove")
+        self.assertEqual((result["added"], result["readded"]), ([], []))
+
+    def test_new_and_returning_members_join_the_projects_active_allocations(self):
+        project = make_project_with_group("lab_grp")
+        removed = make_member(project, "jdoe01", status="Removed")
+        active = make_allocation(project, members=[(removed.user, "Removed")])
+        expired = make_allocation(project, status="Expired", members=[(removed.user, "Removed")])
+        self.put_in_group("lab_grp", "jdoe01", "asmith02")
+
+        sync_project_users_from_external(project.pk)
+
+        self.assertEqual(allocation_status(active, "jdoe01"), "Active")
+        self.assertEqual(allocation_status(active, "asmith02"), "Active")
+        self.assertEqual(allocation_status(expired, "jdoe01"), "Removed")
+        self.assertIsNone(allocation_status(expired, "asmith02"))
+        self.assertEqual(AllocationUser.objects.filter(allocation=active, user__username="jdoe01").count(), 1)
+
+    def test_the_add_from_group_view_brings_back_a_removed_member(self):
+        project = make_project_with_group("lab_grp")
+        removed = make_member(project, "jdoe01", status="Removed")
+        active = make_allocation(project, members=[(removed.user, "Removed")])
+        self.put_in_group("lab_grp", "jdoe01")
+        request = RequestFactory().post(f"/add-group-members-from-external/{project.pk}/")
+        request.user = UserFactory(username="rdms_admin", is_superuser=True)
+        request._dont_enforce_csrf_checks = True
+
+        response = add_group_members_from_external(request, project.pk)
+
+        body = json.loads(response.content)
+        self.assertEqual(body["members_added"], [{"username": "jdoe01"}])
+        removed.refresh_from_db()
+        self.assertEqual(removed.status.name, "Active")
+        self.assertEqual(allocation_status(active, "jdoe01"), "Active")
+
+    def test_sync_all_reports_each_projects_returning_members(self):
+        first = make_project_with_group("first_grp")
+        make_member(first, "jdoe01", status="Removed")
+        self.put_in_group("first_grp", "jdoe01")
+
+        result = sync_all_project_users_from_external()
+
+        self.assertEqual(result["readded"], {first.title: ["jdoe01"]})
+        self.assertIn("brought back 1", result["message"])
 
     def test_sync_all_reports_each_projects_additions_and_skips(self):
         first = make_project_with_group("first_grp")
