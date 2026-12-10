@@ -7,7 +7,7 @@ from django.db.models import Exists, OuterRef, Q
 
 from coldfront.core.allocation.models import Allocation, AllocationUser, AllocationUserStatusChoice
 from coldfront.core.allocation.utils import set_allocation_user_status_to_error
-from coldfront.core.project.models import Project, ProjectUser, ProjectUserStatusChoice
+from coldfront.core.project.models import Project, ProjectAttribute, ProjectUser, ProjectUserStatusChoice
 
 from user_management import utils
 from user_management.constants import ADMIN_GROUP_ATTRIBUTE_NAME, UNIX_GROUP_ATTRIBUTE_NAME
@@ -456,7 +456,7 @@ def sync_project_admin_group(project_pk):
     return {"message": message + ".", "added": added, "not_admins": not_admins}
 
 
-def remove_disabled_project_users(apply=False, max_removals=25):
+def remove_disabled_project_users(apply=False, max_removals=25, project_attribute=None, project_attribute_value=None):
     """Mark Removed the project memberships of people whose directory accounts are disabled.
 
     Covers Active members of projects that aren't Archived, and with each, their memberships of that
@@ -470,9 +470,25 @@ def remove_disabled_project_users(apply=False, max_removals=25):
     too. `apply=False` changes nothing and reports what would change. A run that would remove more
     than `max_removals` memberships removes none and reports them, as held.
 
+    `project_attribute` limits all of it to projects whose attribute of that name has the value
+    `project_attribute_value` (compared ignoring case and surrounding spaces); without it, every
+    project that isn't Archived is covered. An attribute no project has covers nothing.
+
     The result's keys are read by other plugins (tufts_local's alerts), so keep them: see the README.
     """
     live_projects = Project.objects.exclude(status__name="Archived")
+    scope = None
+    if project_attribute is not None:
+        scope = {"project_attribute": project_attribute, "project_attribute_value": project_attribute_value}
+        wanted = str(project_attribute_value).strip().lower()
+        covered = {
+            project_pk
+            for project_pk, value in ProjectAttribute.objects.filter(
+                proj_attr_type__name=project_attribute, project__in=live_projects
+            ).values_list("project_id", "value")
+            if str(value).strip().lower() == wanted
+        }
+        live_projects = live_projects.filter(pk__in=covered)
     members = list(
         ProjectUser.objects.filter(status__name="Active", project__in=live_projects)
         .select_related("user", "role", "project")
@@ -577,6 +593,7 @@ def remove_disabled_project_users(apply=False, max_removals=25):
         reason,
         {
             "applied": applied,
+            "scope": scope,
             "held": held,
             "removal_count": removal_count,
             "max_removals": max_removals,

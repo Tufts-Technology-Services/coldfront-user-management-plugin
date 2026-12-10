@@ -12,6 +12,7 @@ from coldfront.core.project.models import ProjectUser, ProjectUserRoleChoice, Pr
 from coldfront.core.test_helpers.factories import AllocationFactory, UserFactory
 
 from user_management.tasks import remove_disabled_project_users
+from user_management.tests.conftest import set_project_attribute
 from user_management.utils import disabled_directory_accounts
 
 # --- the task, against a directory that's a set of disabled usernames -------------------------------
@@ -252,6 +253,71 @@ def test_history_records_the_user_a_schedule_names(make_project, make_member):
 
     assert status_of(member) == "Removed"
     assert member.history.latest().history_user.username == "svc-coldfront"
+
+
+def managed_project(make_project, value="Yes", **kwargs):
+    project = make_project(**kwargs)
+    if value is not None:
+        set_project_attribute(project, "users_managed", value)
+    return project
+
+
+SCOPE = {"project_attribute": "users_managed", "project_attribute_value": "Yes"}
+
+
+def test_with_a_project_attribute_only_projects_with_its_value_are_covered(make_project, make_member, make_allocation):
+    managed = managed_project(make_project)
+    unmanaged = managed_project(make_project, value="No")
+    unset = managed_project(make_project, value=None)
+    removed = make_member(managed, "gone01")
+    kept_no = make_member(unmanaged, "gone02")
+    kept_unset = make_member(unset, "gonemgr")
+
+    result = remove_disabled_project_users(apply=True, **SCOPE)
+
+    assert status_of(removed) == "Removed"
+    assert status_of(kept_no) == "Active"
+    assert status_of(kept_unset) == "Active"
+    assert [entry["project_pk"] for entry in result["members_removed"]] == [managed.pk]
+    assert result["scope"] == {"project_attribute": "users_managed", "project_attribute_value": "Yes"}
+
+
+def test_the_attributes_value_is_matched_ignoring_case_and_spaces(make_project, make_member):
+    member = make_member(managed_project(make_project, value=" yes "), "gone01")
+
+    remove_disabled_project_users(apply=True, **SCOPE)
+
+    assert status_of(member) == "Removed"
+
+
+def test_with_a_project_attribute_pis_and_strays_of_other_projects_are_left_out(make_project, make_allocation):
+    managed_project(make_project, pi=UserFactory(username="gonepi"))
+    unmanaged = managed_project(make_project, value="No", pi=UserFactory(username="gonepi2"))
+    allocation = make_allocation(unmanaged, [(UserFactory(username="stray01"), "Active")])
+
+    result = remove_disabled_project_users(apply=True, **SCOPE)
+
+    assert [entry["username"] for entry in result["disabled_pis"]] == ["gonepi"]
+    assert result["allocation_memberships_removed"] == []
+    assert allocation_statuses(AllocationUser.objects.get(allocation=allocation).user) == [(allocation.pk, "Active")]
+
+
+def test_an_attribute_no_project_has_covers_nothing(make_project, make_member):
+    member = make_member(managed_project(make_project), "gone01")
+
+    result = remove_disabled_project_users(apply=True, project_attribute="user_managed", project_attribute_value="Yes")
+
+    assert status_of(member) == "Active"
+    assert result["removal_count"] == 0
+
+
+def test_without_a_project_attribute_every_project_is_covered_and_the_scope_says_so(make_project, make_member):
+    member = make_member(managed_project(make_project, value="No"), "gone01")
+
+    result = remove_disabled_project_users(apply=True)
+
+    assert status_of(member) == "Removed"
+    assert result["scope"] is None
 
 
 # --- the batch lookup, against a fake directory ------------------------------------------------------
