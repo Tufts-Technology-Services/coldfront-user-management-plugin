@@ -292,7 +292,7 @@ def sync_project_users_from_external(project_pk):
     )
     project_users.append(project.pi.username)  # ensure PI is included in project users
     missing_users = usernames - set(project_users)
-    added, skipped = [], []
+    added, skipped, disabled = [], [], []
     for username in sorted(missing_users):
         logger.info(
             "User %s is a member of project group(s) but does not have an active project user record. Creating project user.",
@@ -304,14 +304,22 @@ def sync_project_users_from_external(project_pk):
             # e.g. a username parsed wrongly from Grouper, or someone who has left: not a ColdFront user to make
             logger.warning("Group %s lists %s, whom the directory doesn't know. Not adding them.", group, username)
             skipped.append(username)
+        except utils.UserAccountDisabledError:
+            # someone no longer at the institution, still in the group: report them, don't make them a member
+            logger.warning("Group %s lists %s, whose account is disabled. Not adding them.", group, username)
+            disabled.append(username)
         else:
             added.append(username)
     # reported, never acted on: making someone a Manager gives them approver rights
     admin_group_extras = admin_group_members_who_arent_admins(project, client)
     return {
-        "message": f"Added {len(added)} and skipped {len(skipped)} of group {group}'s members to {project.title}.",
+        "message": (
+            f"Added {len(added)} of group {group}'s members to {project.title}; skipped {len(skipped)} the "
+            f"directory doesn't know and {len(disabled)} with disabled accounts."
+        ),
         "added": added,
         "skipped": skipped,
+        "disabled": disabled,
         "admin_group_extras": admin_group_extras,
     }
 
@@ -320,10 +328,11 @@ def sync_all_project_users_from_external():
     """
     Sync all users and groups for all projects with the external system.
 
-    The result names, per project title, the members added and those skipped because the directory
-    doesn't know them. Projects with neither are left out.
+    The result names, per project title, the members added, those skipped because the directory
+    doesn't know them, and those skipped because their accounts are disabled. Projects with none are
+    left out.
     """
-    added, skipped = {}, {}
+    added, skipped, disabled = {}, {}, {}
     for project in Project.objects.all():
         result = sync_project_users_from_external(project.pk)
         if not result:
@@ -332,12 +341,19 @@ def sync_all_project_users_from_external():
             added[project.title] = result["added"]
         if result["skipped"]:
             skipped[project.title] = result["skipped"]
+        if result["disabled"]:
+            disabled[project.title] = result["disabled"]
     added_count = sum(len(usernames) for usernames in added.values())
     skipped_count = sum(len(usernames) for usernames in skipped.values())
+    disabled_count = sum(len(usernames) for usernames in disabled.values())
     return {
-        "message": f"Added {added_count} and skipped {skipped_count} external group members across all projects.",
+        "message": (
+            f"Added {added_count} external group members across all projects; skipped {skipped_count} the "
+            f"directory doesn't know and {disabled_count} with disabled accounts."
+        ),
         "added": added,
         "skipped": skipped,
+        "disabled": disabled,
     }
 
 

@@ -6,6 +6,7 @@ from django.views.decorators.http import require_GET, require_POST
 from coldfront.core.project.models import Project, ProjectUser
 
 from user_management.utils import (
+    UserAccountDisabledError,
     UserNotInDirectoryError,
     create_project_user_from_username,
     get_project_group_members_from_external,
@@ -51,6 +52,8 @@ def add_group_members_from_external(request, project_id) -> list[str]:
             create_project_user_from_username(username, project, role="User", status="Active")
         except UserNotInDirectoryError:
             skipped.append({"username": username, "reason": "not in the directory"})
+        except UserAccountDisabledError:
+            skipped.append({"username": username, "reason": "account disabled"})
         else:
             members.append({"username": username})
     return JsonResponse({"members_added": members, "skipped": skipped, "group": group}, status=200)
