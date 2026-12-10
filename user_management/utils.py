@@ -220,6 +220,49 @@ def directory_account_disabled(search, username) -> bool:
     return bool(int(values[0]) & ACCOUNT_DISABLED_FLAG)
 
 
+def disabled_directory_accounts(usernames, search=None, batch_size=100) -> set[str]:
+    """Which of `usernames` the directory marks disabled, looked up a batch at a time.
+
+    One search per `batch_size` distinct usernames, matched case-insensitively, reading each found
+    account's userAccountControl as directory_account_disabled does. Returns the usernames as
+    given. A username the directory doesn't have isn't disabled; nor is anyone, when the directory
+    has no userAccountControl attribute. `search` is a bound LDAPUserSearch, by default a new one.
+    """
+    # first spelling of each, by its lowercase form, in the order given
+    given = {}
+    for username in usernames:
+        given.setdefault(username.lower(), username)
+    if not given:
+        return set()
+    search = search or LDAPUserSearch("", "")
+    connection = search.conn
+    schema = connection.server.schema
+    # ldap3 refuses a search naming an attribute the loaded schema doesn't have
+    if schema is not None and "useraccountcontrol" not in {name.lower() for name in schema.attribute_types}:
+        return set()
+    username_attribute = search.ATTRIBUTE_MAP[search.USERNAME_ONLY_ATTR]
+    names = list(given.values())
+    disabled = set()
+    for start in range(0, len(names), batch_size):
+        batch = names[start : start + batch_size]
+        terms = "".join(f"({username_attribute}={escape_filter_chars(name)})" for name in batch)
+        connection.search(
+            search_base=search.LDAP_USER_SEARCH_BASE,
+            search_filter=f"(|{terms})",
+            attributes=[username_attribute, "userAccountControl"],
+            size_limit=0,
+        )
+        for entry in connection.entries:
+            attributes = entry.entry_attributes_as_dict
+            found = (attributes.get(username_attribute) or [None])[0]
+            flags = (attributes.get("userAccountControl") or [None])[0]
+            if found is None or flags is None or not int(flags) & ACCOUNT_DISABLED_FLAG:
+                continue
+            if str(found).lower() in given:
+                disabled.add(given[str(found).lower()])
+    return disabled
+
+
 def create_project_user_from_username(username, project, role="User", status="Active"):
     """
     Make `username` a member of `project`, creating their ColdFront user if there isn't one yet.
