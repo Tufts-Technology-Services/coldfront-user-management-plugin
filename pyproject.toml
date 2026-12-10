@@ -23,6 +23,7 @@ classifiers = [
 ]
 dependencies = [
     "coldfront>=1.1.7,<2",
+    "coldfront-utils @ git+https://github.com/Tufts-Technology-Services/coldfront-utils",
 ]
 
 [project.urls]
@@ -52,6 +53,10 @@ testpaths = ["user_management/tests"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["user_management"]
+
+[tool.hatch.metadata]
+# coldfront-utils is named by its git URL
+allow-direct-references = true
 
 [[tool.uv.index]]
 name = "testpypi"
