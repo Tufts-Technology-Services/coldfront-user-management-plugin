@@ -31,6 +31,20 @@ When a user is added to a group that doesn't exist yet, the plugin creates it. B
 one whose name isn't lowercase: adding the user fails, as any other failure to add them does. Groups that
 already exist keep whatever case they have, and users are added to them as before.
 
+## Adding Members From a Project's Group
+
+`user_management.tasks.sync_project_users_from_external(project_pk)`, and
+`sync_all_project_users_from_external()` for every project, make the members of a project's group
+members of the project. Only someone with no membership of the project at all is added: a member
+marked Removed in ColdFront stays removed, even while still in the group. The superuser view
+`add_group_members_from_external` does the same for group members who aren't Active members. Both
+skip a group member, and list them in the result, when:
+
+- the directory (`LDAP_USER_SEARCH_*`) has no account for them (`skipped`), such as a username read
+  wrongly from the group;
+- their Active Directory account is disabled (`disabled`), as it is for most people no longer at the
+  institution. On a directory with no `userAccountControl` attribute, nobody counts as disabled.
+
 ## Admin Groups
 
 With `MANAGE_GROUPS_AT_PROJECT_LEVEL=True`, a project can also have an **Admin Group** project

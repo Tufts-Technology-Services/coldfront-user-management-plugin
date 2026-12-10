@@ -7,6 +7,7 @@ from pathlib import Path
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.db.models import Q
+from ldap3.utils.conv import escape_filter_chars
 
 from coldfront.core.allocation.models import Allocation
 from coldfront.core.project.models import Project, ProjectUser, ProjectUserRoleChoice, ProjectUserStatusChoice
@@ -184,6 +185,41 @@ class UserNotInDirectoryError(Exception):
     """The directory (LDAP) has no account for a username, so it isn't added to a project."""
 
 
+class UserAccountDisabledError(Exception):
+    """The directory has the username's account but it's disabled, so it isn't added to a project."""
+
+
+#: Active Directory's userAccountControl flag for a disabled account (ACCOUNTDISABLE)
+ACCOUNT_DISABLED_FLAG = 0x2
+
+
+def directory_account_disabled(search, username) -> bool:
+    """Whether the directory marks `username`'s account disabled, over `search`'s connection.
+
+    `search` is a bound LDAPUserSearch. Reads Active Directory's userAccountControl and tests its
+    ACCOUNTDISABLE flag. False when the directory has no userAccountControl attribute (an LDAP server
+    that isn't AD), no entry for the username, or no value: then nothing says the account is disabled.
+    """
+    connection = search.conn
+    schema = connection.server.schema
+    # ldap3 refuses a search naming an attribute the loaded schema doesn't have
+    if schema is not None and "useraccountcontrol" not in {name.lower() for name in schema.attribute_types}:
+        return False
+    username_attribute = search.ATTRIBUTE_MAP[search.USERNAME_ONLY_ATTR]
+    connection.search(
+        search_base=search.LDAP_USER_SEARCH_BASE,
+        search_filter=f"({username_attribute}={escape_filter_chars(username)})",
+        attributes=["userAccountControl"],
+        size_limit=1,
+    )
+    if not connection.entries:
+        return False
+    values = connection.entries[0].entry_attributes_as_dict.get("userAccountControl") or []
+    if not values:
+        return False
+    return bool(int(values[0]) & ACCOUNT_DISABLED_FLAG)
+
+
 def create_project_user_from_username(username, project, role="User", status="Active"):
     """
     Make `username` a member of `project`, creating their ColdFront user if there isn't one yet.
@@ -192,10 +228,17 @@ def create_project_user_from_username(username, project, role="User", status="Ac
     UserNotInDirectoryError and creates nothing, whether or not ColdFront already has a user by that
     name. An external group can list usernames that aren't real accounts, such as one parsed
     wrongly from a display name, or someone who has left.
+
+    Nor for an account the directory marks disabled (directory_account_disabled): it raises
+    UserAccountDisabledError and creates nothing. Groups keep people who are no longer at the
+    institution, whose disabled accounts are still in the directory.
     """
-    results = LDAPUserSearch("", "").search_a_user(username, "username_only")
+    search = LDAPUserSearch("", "")
+    results = search.search_a_user(username, "username_only")
     if not results:
         raise UserNotInDirectoryError(f"The directory has no account for {username}.")
+    if directory_account_disabled(search, username):
+        raise UserAccountDisabledError(f"The directory has {username}'s account, but it's disabled.")
 
     user_obj, created = User.objects.get_or_create(username=username)
     if created:
