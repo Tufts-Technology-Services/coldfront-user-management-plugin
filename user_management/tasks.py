@@ -290,19 +290,21 @@ def sync_project_users_from_external(project_pk):
         logger.warning("Group %s has members whose username couldn't be read. Skipping them.", group)
         usernames.discard(None)
 
-    project_users = list(
-        ProjectUser.objects.filter(project__pk=project_pk).values_list("user__username", flat=True).distinct()
-    )
-    project_users.append(project.pi.username)  # ensure PI is included in project users
-    missing_users = usernames - set(project_users)
-    added, skipped, disabled = [], [], []
+    memberships = ProjectUser.objects.filter(project__pk=project_pk).values_list("user__username", "status__name")
+    # a Removed member who's still in the group, and whose account is enabled, is brought back: ColdFront
+    # should match who has access. Any other membership, such as one pending removal, is left alone.
+    removed_members = {username for username, status in memberships if status == "Removed"}
+    present = {username for username, status in memberships if status != "Removed"}
+    present.add(project.pi.username)  # ensure PI is included in project users
+    missing_users = usernames - present
+    added, readded, skipped, disabled = [], [], [], []
     for username in sorted(missing_users):
         logger.info(
-            "User %s is a member of project group(s) but does not have an active project user record. Creating project user.",
+            "User %s is a member of project group(s) but not a current project member. Making them one.",
             username,
         )
         try:
-            utils.create_project_user_from_username(username, project)
+            project_user = utils.create_project_user_from_username(username, project)
         except utils.UserNotInDirectoryError:
             # e.g. a username parsed wrongly from Grouper, or someone who has left: not a ColdFront user to make
             logger.warning("Group %s lists %s, whom the directory doesn't know. Not adding them.", group, username)
@@ -312,15 +314,18 @@ def sync_project_users_from_external(project_pk):
             logger.warning("Group %s lists %s, whose account is disabled. Not adding them.", group, username)
             disabled.append(username)
         else:
-            added.append(username)
+            (readded if username in removed_members else added).append(username)
+            # every Active member is a user of the project's Active allocations
+            add_project_user_to_allocations(project_user.pk)
     # reported, never acted on: making someone a Manager gives them approver rights
     admin_group_extras = admin_group_members_who_arent_admins(project, client)
     return {
         "message": (
-            f"Added {len(added)} of group {group}'s members to {project.title}; skipped {len(skipped)} the "
-            f"directory doesn't know and {len(disabled)} with disabled accounts."
+            f"Added {len(added)} and brought back {len(readded)} of group {group}'s members to {project.title}; "
+            f"skipped {len(skipped)} the directory doesn't know and {len(disabled)} with disabled accounts."
         ),
         "added": added,
+        "readded": readded,
         "skipped": skipped,
         "disabled": disabled,
         "admin_group_extras": admin_group_extras,
@@ -331,30 +336,34 @@ def sync_all_project_users_from_external():
     """
     Sync all users and groups for all projects with the external system.
 
-    The result names, per project title, the members added, those skipped because the directory
-    doesn't know them, and those skipped because their accounts are disabled. Projects with none are
-    left out.
+    The result names, per project title, the members added, those brought back, those skipped because
+    the directory doesn't know them, and those skipped because their accounts are disabled. Projects
+    with none are left out.
     """
-    added, skipped, disabled = {}, {}, {}
+    added, readded, skipped, disabled = {}, {}, {}, {}
     for project in Project.objects.all():
         result = sync_project_users_from_external(project.pk)
         if not result:
             continue
         if result["added"]:
             added[project.title] = result["added"]
+        if result["readded"]:
+            readded[project.title] = result["readded"]
         if result["skipped"]:
             skipped[project.title] = result["skipped"]
         if result["disabled"]:
             disabled[project.title] = result["disabled"]
     added_count = sum(len(usernames) for usernames in added.values())
+    readded_count = sum(len(usernames) for usernames in readded.values())
     skipped_count = sum(len(usernames) for usernames in skipped.values())
     disabled_count = sum(len(usernames) for usernames in disabled.values())
     return {
         "message": (
-            f"Added {added_count} external group members across all projects; skipped {skipped_count} the "
-            f"directory doesn't know and {disabled_count} with disabled accounts."
+            f"Added {added_count} and brought back {readded_count} external group members across all projects; "
+            f"skipped {skipped_count} the directory doesn't know and {disabled_count} with disabled accounts."
         ),
         "added": added,
+        "readded": readded,
         "skipped": skipped,
         "disabled": disabled,
     }
