@@ -47,7 +47,8 @@ skip a group member, and list them in the result, when:
 
 ## Removing Members With Disabled Accounts
 
-`user_management.tasks.remove_disabled_project_users(apply=False, max_removals=25)` marks Removed
+`user_management.tasks.remove_disabled_project_users(apply=False, max_removals=25, project_attribute=None,
+project_attribute_value=None)` marks Removed
 the project memberships of people whose Active Directory accounts are disabled: Active members of
 projects that aren't Archived, with their memberships of that project's allocations. It also marks
 Removed a disabled person's allocation memberships on projects they were never a member of, or were
@@ -58,11 +59,15 @@ sync above won't add them back. The plan is `docs/disabled-accounts-plan.md`.
 - **A removed Manager** is listed with the project's remaining enabled approvers (its PI, if
   enabled, and other Managers), and a project left with none is listed too.
 - **`apply=False`**, the default, changes nothing and reports what it would do.
+- **`project_attribute`, `project_attribute_value`** limit all of it, PIs and stray allocation
+  memberships included, to projects whose attribute of that name has that value (ignoring case and
+  surrounding spaces). Without them, every project that isn't Archived is covered. An attribute no
+  project has covers nothing.
 - **`max_removals`**: a run that would remove more memberships than this removes none, and reports
   them as held. It guards against a bad directory read making many accounts look disabled.
 
 Run it daily from a django-q Schedule, with kwargs such as `apply=True, max_removals=25,
-_acting_user="<service account>"`; `_acting_user` (coldfront-utils' task context) names the account
+project_attribute="users_managed", project_attribute_value="Yes", _acting_user="<service account>"`; `_acting_user` (coldfront-utils' task context) names the account
 history records the changes as, and must exist in ColdFront.
 
 The result's keys are read by tufts_local's alerts, so they're kept stable:
@@ -71,6 +76,7 @@ The result's keys are read by tufts_local's alerts, so they're kept stable:
 |---|---|
 | `message` | `dry run:...`, `held:...` or `removed:...`, with counts |
 | `applied`, `held` | whether changes were made; whether the cap stopped them |
+| `scope` | `{project_attribute, project_attribute_value}` the run was limited by, or null for every project |
 | `removal_count`, `max_removals` | memberships to remove (members, Managers and stray allocation memberships), and the cap |
 | `members_removed` | `{project_pk, project, username}` per member who isn't a Manager |
 | `managers_removed` | the same, plus `remaining_approvers` |
