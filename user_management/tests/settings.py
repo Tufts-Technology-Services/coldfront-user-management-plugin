@@ -8,7 +8,8 @@ Tests that need a different client or group attribute override them with overrid
 
 from coldfront.config.settings import *  # noqa: F403
 
-INSTALLED_APPS += ["user_management"]  # noqa: F405
+# task_context, as on the hosts, so history records the user a task acts as
+INSTALLED_APPS += ["user_management", "coldfront_utils.task_context"]  # noqa: F405
 
 DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}}
 # a deliberately weak hasher: creating users is much faster, and nothing here checks its strength
