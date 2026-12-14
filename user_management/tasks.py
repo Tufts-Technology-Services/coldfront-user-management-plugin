@@ -1,9 +1,12 @@
 import logging
+from uuid import uuid4
 
-from coldfront_utils.tasks import build_task_result
+from coldfront_utils.tasks import RetryLater, build_task_result, reschedulable
 from django.contrib.auth.models import User
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
+from django_q.models import Task
+from django_q.tasks import async_chain
 
 from coldfront.core.allocation.models import Allocation, AllocationUser, AllocationUserStatusChoice
 from coldfront.core.allocation.utils import set_allocation_user_status_to_error
@@ -13,6 +16,13 @@ from user_management import utils
 from user_management.constants import ADMIN_GROUP_ATTRIBUTE_NAME, UNIX_GROUP_ATTRIBUTE_NAME
 
 logger = logging.getLogger(__name__)
+
+# Each batch of the nightly sync gets this many seconds. Race: it must stay under django-q's retry (600 at
+# Tufts). The Redis broker has no acknowledgements, so a task still running after `retry` seconds is queued
+# again, and two copies of a batch would sync the same projects at once (see sync_project_users_batch).
+SYNC_BATCH_TIMEOUT = 300
+# How many times, a minute apart, the nightly sync's summary waits for batches whose results aren't saved yet
+SUMMARY_WAITS = 5
 
 
 def add_allocation_user_to_group(user_pk):
@@ -262,9 +272,11 @@ def remove_all_project_users_from_groups(project_pk):
     utils.remove_user_from_group_set(pi_user.username, group_diff)
 
 
-def sync_project_users_from_external(project_pk):
+def sync_project_users_from_external(project_pk, client=None):
     """
     Sync all users and groups with the external system. This is a potentially long-running task that should be run asynchronously.
+
+    `client` is a UserManagementClient to use, so that a batch of projects can share one; by default, a new one.
     """
     project = Project.objects.get(pk=project_pk)
     groups = utils.get_project_attribute_values_set(project, UNIX_GROUP_ATTRIBUTE_NAME)
@@ -278,7 +290,7 @@ def sync_project_users_from_external(project_pk):
         )
     group = list(groups)[0]
     usernames = set()
-    client = utils.get_client()
+    client = client or utils.get_client()
     if not client.group_exists(group):
         logger.warning("Group %s does not exist in external system. Skipping group.", group)
     else:
@@ -315,7 +327,11 @@ def sync_project_users_from_external(project_pk):
             disabled.append(username)
         else:
             (readded if username in removed_members else added).append(username)
-            # every Active member is a user of the project's Active allocations
+            # every Active member is a user of the project's Active allocations.
+            # Race: the membership is saved before this runs, in a separate step. If the task is killed in
+            # between, such as by a batch's SYNC_BATCH_TIMEOUT, the person is an Active member who isn't on
+            # the project's allocations, and later syncs won't add them: they count as present. The batch
+            # is reported failed, with all its projects.
             add_project_user_to_allocations(project_user.pk)
     # reported, never acted on: making someone a Manager gives them approver rights
     admin_group_extras = admin_group_members_who_arent_admins(project, client)
@@ -332,40 +348,169 @@ def sync_project_users_from_external(project_pk):
     }
 
 
+def project_label(project):
+    """How the nightly sync's results name a project: its title, with its pk, since titles aren't unique."""
+    return f"{project.title} (#{project.pk})"
+
+
 def sync_all_project_users_from_external():
     """
-    Sync all users and groups for all projects with the external system.
+    Queue the sync of every project that has a group, in batches, as a django-q chain ending in a summary.
+    Archived projects are left out: their groups' members aren't brought back into them.
 
-    The result names, per project title, the members added, those brought back, those skipped because
-    the directory doesn't know them, and those skipped because their accounts are disabled. Projects
-    with none are left out.
+    The batches run one after another (sync_project_users_batch), each under SYNC_BATCH_TIMEOUT, so the
+    queue holds one of them at a time and a slow batch fails only its own projects. The last link,
+    summarise_project_user_sync, gives the result for the whole run. The chain's group, returned here,
+    names the run: a new random id for each run, shaped like a django-q task id so the task report can
+    tell it's one run, and so two runs never share it (each summary counts the batches in its group).
+
+    Races and losses to know about:
+
+    - django-q carries the rest of the chain in each link's task package. If a link is lost, for instance
+      when its worker is killed by a restart, the links after it are probably lost with it (inferred from
+      django-q's code, not tested): those projects aren't synced that night, and no summary appears.
+      The next night's run covers every project again.
+    - A run that overlaps another, such as a manual run during the nightly one, syncs the same projects
+      twice at once. See sync_project_users_batch for what that can do.
     """
-    added, readded, skipped, disabled = {}, {}, {}, {}
-    for project in Project.objects.all():
-        result = sync_project_users_from_external(project.pk)
-        if not result:
+    project_pks = list(
+        Project.objects.filter(projectattribute__proj_attr_type__name=UNIX_GROUP_ATTRIBUTE_NAME)
+        .exclude(status__name="Archived")
+        .distinct()
+        .order_by("pk")
+        .values_list("pk", flat=True)
+    )
+    size = utils.sync_batch_size()
+    batches = [project_pks[start : start + size] for start in range(0, len(project_pks), size)]
+    # shaped like a django-q task id (32 hex digits): the task report folds a group of that shape into one run
+    group = uuid4().hex
+    chain = [
+        (f"{__name__}.sync_project_users_batch", (), {"project_pks": batch, "timeout": SYNC_BATCH_TIMEOUT})
+        for batch in batches
+    ]
+    chain.append((f"{__name__}.summarise_project_user_sync", (), {"sync_group": group, "batch_count": len(batches)}))
+    async_chain(chain, group=group)
+    return {
+        "message": f"Queued {len(project_pks)} projects in {len(batches)} batches; the summary is in group {group}.",
+        "group": group,
+    }
+
+
+def sync_project_users_batch(project_pks):
+    """
+    Sync the projects `project_pks`, one Grouper client for them all, as one link of the nightly chain.
+
+    The result has each project's sync result under "projects", by project_label, and under "failed" the error of
+    any project whose sync raised: the other projects are still synced. "not_synced" names, with the reason,
+    each project it was given but didn't sync: one deleted since the run was queued ("no longer exists",
+    named "project #<pk>"), or one with no group any more ("no group"). So every project given to it is
+    in one of the three.
+
+    Race: nothing stops another task, or the superuser view add_group_members_from_external, from
+    syncing the same project at the same moment, as an overlapping run or a requeued copy of this batch
+    would (see SYNC_BATCH_TIMEOUT). create_project_user_from_username checks for a membership and then
+    creates one, without a lock, so both could try to create it. ProjectUser is unique on (user,
+    project), so the second fails with an IntegrityError rather than making a duplicate. Here that's
+    caught, and the project is listed under "failed" for that night.
+    """
+    client = utils.get_client()
+    projects, failed, not_synced = {}, {}, {}
+    found = Project.objects.filter(pk__in=project_pks).order_by("pk")
+    for pk in sorted(set(project_pks) - {project.pk for project in found}):
+        not_synced[f"project #{pk}"] = "no longer exists"
+    for project in found:
+        try:
+            result = sync_project_users_from_external(project.pk, client=client)
+        except Exception as error:
+            logger.exception("Syncing project %s's users from its group failed", project_label(project))
+            failed[project_label(project)] = f"{type(error).__name__}: {error}"
             continue
-        if result["added"]:
-            added[project.title] = result["added"]
-        if result["readded"]:
-            readded[project.title] = result["readded"]
-        if result["skipped"]:
-            skipped[project.title] = result["skipped"]
-        if result["disabled"]:
-            disabled[project.title] = result["disabled"]
-    added_count = sum(len(usernames) for usernames in added.values())
-    readded_count = sum(len(usernames) for usernames in readded.values())
-    skipped_count = sum(len(usernames) for usernames in skipped.values())
-    disabled_count = sum(len(usernames) for usernames in disabled.values())
+        if result:
+            projects[project_label(project)] = result
+        else:
+            # sync_project_users_from_external gives nothing only for a project without a group
+            not_synced[project_label(project)] = "no group"
     return {
         "message": (
-            f"Added {added_count} and brought back {readded_count} external group members across all projects; "
-            f"skipped {skipped_count} the directory doesn't know and {disabled_count} with disabled accounts."
+            f"Synced {len(projects)} of {len(project_pks)} projects' groups; {len(failed)} failed, "
+            f"{len(not_synced)} not synced."
         ),
+        "projects": projects,
+        "failed": failed,
+        "not_synced": not_synced,
+    }
+
+
+# The retry runs in the run's group: without a group in its q_options, django-q's scheduler would give it
+# one of its own, and the run's final summary would be missing from the run's group.
+@reschedulable(retries=SUMMARY_WAITS, wait=1, q_options=lambda sync_group, **_: {"group": sync_group})
+def summarise_project_user_sync(sync_group, batch_count, waits_left=SUMMARY_WAITS):
+    """
+    The result of the nightly sync whose chain is `sync_group`, from its `batch_count` batches' results.
+
+    Names, per project (project_label), the members added, those brought back, those skipped because the directory
+    doesn't know them, and those skipped because their accounts are disabled; projects with none are left
+    out. "failed" names each project whose sync failed, with the error, whether it failed alone or its
+    whole batch did. "not_synced" names, with the reason, each project a batch was given but didn't sync
+    (see sync_project_users_batch). "batches_not_reported" counts batches with no result, such as ones lost
+    to a restart.
+
+    Race: django-q queues a chain's next link before it saves the last one's result (django_q.monitor's
+    save_task calls async_chain first), so this can start while the last batch's Task row is still
+    unsaved. While batches are missing it runs again a minute later, up to `waits_left` more times, then
+    reports without them, counting them in "batches_not_reported". A batch whose result is saved later
+    than that is left out of the summary, though its own Task row still has its result.
+
+    A run that waited leaves its "scheduled:..." results in the group too: the run's summary is the
+    latest summarise_project_user_sync task in it.
+    """
+    # waits_left counts down with the decorator's own retries, one each run, so it mustn't start above
+    # them: the decorator would run out first, and fail the task instead of letting it report
+    waits_left = min(waits_left, SUMMARY_WAITS)
+    batches = Task.objects.filter(group=sync_group, func=f"{__name__}.sync_project_users_batch")
+    missing = batch_count - batches.count()
+    # the race above: a batch missing now may only be waiting for the monitor to save its result
+    if missing > 0 and waits_left > 0:
+        raise RetryLater(f"{missing} of {batch_count} batches haven't reported yet", waits_left=waits_left - 1)
+    added, readded, skipped, disabled, failed, not_synced = {}, {}, {}, {}, {}, {}
+    for batch in batches:
+        if not batch.success:
+            # a timeout or a crash: its result is the error and traceback; the first line says which
+            reason = str(batch.result).splitlines()[0] if batch.result else "failed"
+            pks = (batch.kwargs or {}).get("project_pks", [])
+            for project in Project.objects.filter(pk__in=pks):
+                failed[project_label(project)] = reason
+            continue
+        failed.update(batch.result["failed"])
+        not_synced.update(batch.result["not_synced"])
+        for label, result in batch.result["projects"].items():
+            for key, found in (("added", added), ("readded", readded), ("skipped", skipped), ("disabled", disabled)):
+                if result.get(key):
+                    found[label] = result[key]
+    not_reported = max(missing, 0)
+
+    def count_usernames(found):
+        return sum(len(usernames) for usernames in found.values())
+
+    message = (
+        f"Added {count_usernames(added)} and brought back {count_usernames(readded)} external group members across all projects; "
+        f"skipped {count_usernames(skipped)} the directory doesn't know and {count_usernames(disabled)} with disabled accounts."
+    )
+    if failed:
+        message += f" {len(failed)} project{'' if len(failed) == 1 else 's'} failed."
+    if not_synced:
+        message += f" {len(not_synced)} project{'' if len(not_synced) == 1 else 's'} not synced."
+    if not_reported:
+        message += f" {not_reported} of {batch_count} batches didn't report."
+    return {
+        "message": message,
         "added": added,
         "readded": readded,
         "skipped": skipped,
         "disabled": disabled,
+        "failed": failed,
+        "not_synced": not_synced,
+        "batches_not_reported": not_reported,
     }
 
 
