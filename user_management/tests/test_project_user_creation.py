@@ -12,12 +12,18 @@ ColdFront should match who has access: an enabled group member marked Removed in
 Active member again, as a User, and new and returning members join the project's Active allocations.
 """
 
+import ast
 import json
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 from django.contrib.auth.models import User
-from django.test import RequestFactory, TestCase
+from django.test import RequestFactory, TestCase, override_settings
+from django.utils import timezone
+from django.utils.module_loading import import_string
+from django_q.models import Schedule, Task
 
 from coldfront.core.allocation.models import AllocationStatusChoice, AllocationUser, AllocationUserStatusChoice
 from coldfront.core.project.models import ProjectUser, ProjectUserRoleChoice, ProjectUserStatusChoice
@@ -27,13 +33,21 @@ from coldfront.core.test_helpers.factories import (
     ProjectAttributeFactory,
     ProjectAttributeTypeFactory,
     ProjectFactory,
+    ProjectStatusChoiceFactory,
     ProjectUserRoleChoiceFactory,
     ProjectUserStatusChoiceFactory,
     UserFactory,
 )
 
 from user_management.constants import UNIX_GROUP_ATTRIBUTE_NAME
-from user_management.tasks import sync_all_project_users_from_external, sync_project_users_from_external
+from user_management.tasks import (
+    SUMMARY_WAITS,
+    SYNC_BATCH_TIMEOUT,
+    summarise_project_user_sync,
+    sync_all_project_users_from_external,
+    sync_project_users_batch,
+    sync_project_users_from_external,
+)
 from user_management.tests.helpers import UserManagementClient
 from user_management.utils import (
     UserAccountDisabledError,
@@ -100,8 +114,38 @@ def allocation_status(allocation, username):
     return found.status.name if found else None
 
 
-def make_project_with_group(group):
-    project = ProjectFactory()
+def run_chain_in_order(chain, group):
+    """Stands in for django-q's async_chain: runs each link in turn, and saves its result as a Task, as the
+    cluster would."""
+    for index, (func_path, args, kwargs) in enumerate(chain):
+        kwargs = {key: value for key, value in kwargs.items() if key != "timeout"}
+        started = timezone.now()
+        try:
+            result, success = import_string(func_path)(*args, **kwargs), True
+        except Exception as error:
+            result, success = str(error), False
+        Task.objects.create(
+            id=uuid4().hex,
+            name=f"link-{index}",
+            func=func_path,
+            args=args,
+            kwargs=kwargs,
+            group=group,
+            started=started,
+            stopped=timezone.now(),
+            success=success,
+            result=result,
+        )
+    return group
+
+
+def labelled(project):
+    """How the sync's results name a project: titles aren't unique, so with its pk."""
+    return f"{project.title} (#{project.pk})"
+
+
+def make_project_with_group(group, status="Active"):
+    project = ProjectFactory(status=ProjectStatusChoiceFactory(name=status))
     group_type = ProjectAttributeTypeFactory(
         name=UNIX_GROUP_ATTRIBUTE_NAME, attribute_type=PAttributeTypeFactory(name="Text")
     )
@@ -326,14 +370,20 @@ class SyncProjectUsersFromExternalTests(TestCase):
         self.assertEqual(removed.status.name, "Active")
         self.assertEqual(allocation_status(active, "jdoe01"), "Active")
 
+    def run_sync_all(self):
+        """Run the nightly sync's chain at once, and give the summary's result."""
+        with patch("user_management.tasks.async_chain", run_chain_in_order):
+            queued = sync_all_project_users_from_external()
+        return Task.objects.get(group=queued["group"], func="user_management.tasks.summarise_project_user_sync").result
+
     def test_sync_all_reports_each_projects_returning_members(self):
         first = make_project_with_group("first_grp")
         make_member(first, "jdoe01", status="Removed")
         self.put_in_group("first_grp", "jdoe01")
 
-        result = sync_all_project_users_from_external()
+        result = self.run_sync_all()
 
-        self.assertEqual(result["readded"], {first.title: ["jdoe01"]})
+        self.assertEqual(result["readded"], {labelled(first): ["jdoe01"]})
         self.assertIn("brought back 1", result["message"])
 
     def test_sync_all_reports_each_projects_additions_and_skips(self):
@@ -342,10 +392,10 @@ class SyncProjectUsersFromExternalTests(TestCase):
         self.put_in_group("first_grp", "jdoe01", "Chanyoung")
         self.put_in_group("second_grp", "asmith02", "clondo01")
 
-        result = sync_all_project_users_from_external()
+        result = self.run_sync_all()
 
-        self.assertEqual(result["added"], {first.title: ["jdoe01"], second.title: ["asmith02"]})
-        self.assertEqual(result["skipped"], {first.title: ["Chanyoung"], second.title: ["clondo01"]})
+        self.assertEqual(result["added"], {labelled(first): ["jdoe01"], labelled(second): ["asmith02"]})
+        self.assertEqual(result["skipped"], {labelled(first): ["Chanyoung"], labelled(second): ["clondo01"]})
         self.assertIn("skipped 2", result["message"])
 
     def test_sync_all_reports_each_projects_disabled_accounts(self):
@@ -354,11 +404,152 @@ class SyncProjectUsersFromExternalTests(TestCase):
         self.put_in_group("first_grp", "jdoe01", "gone01")
         self.put_in_group("second_grp", "asmith02")
 
-        result = sync_all_project_users_from_external()
+        result = self.run_sync_all()
 
-        self.assertEqual(result["added"], {first.title: ["jdoe01"], second.title: ["asmith02"]})
-        self.assertEqual(result["disabled"], {first.title: ["gone01"]})
+        self.assertEqual(result["added"], {labelled(first): ["jdoe01"], labelled(second): ["asmith02"]})
+        self.assertEqual(result["disabled"], {labelled(first): ["gone01"]})
         self.assertIn("1 with disabled accounts", result["message"])
+
+    @override_settings(USER_MANAGEMENT_SYNC_BATCH_SIZE=2)
+    def test_sync_all_queues_projects_with_groups_in_batches_then_a_summary(self):
+        first = make_project_with_group("first_grp")
+        second = make_project_with_group("second_grp")
+        third = make_project_with_group("third_grp")
+        ProjectFactory()  # no group: nothing to sync, so not queued
+        make_project_with_group("old_grp", status="Archived")  # Archived: not queued
+        chains = []
+
+        def record_chain(chain, group):
+            chains.append((chain, group))
+            return group
+
+        with patch("user_management.tasks.async_chain", record_chain):
+            result = sync_all_project_users_from_external()
+
+        [(chain, group)] = chains
+        batch = "user_management.tasks.sync_project_users_batch"
+        self.assertEqual(
+            chain,
+            [
+                (batch, (), {"project_pks": [first.pk, second.pk], "timeout": SYNC_BATCH_TIMEOUT}),
+                (batch, (), {"project_pks": [third.pk], "timeout": SYNC_BATCH_TIMEOUT}),
+                ("user_management.tasks.summarise_project_user_sync", (), {"sync_group": group, "batch_count": 2}),
+            ],
+        )
+        self.assertEqual(result["group"], group)
+        self.assertIn("3 projects in 2 batches", result["message"])
+
+    def test_batch_task_says_why_it_did_not_sync_a_project_given_to_it(self):
+        # between the run being queued and its batch running, a project can be deleted or lose its group
+        deleted = make_project_with_group("gone_grp")
+        deleted_pk = deleted.pk
+        deleted.delete()
+        groupless = ProjectFactory()
+        synced = make_project_with_group("lab_grp")
+
+        result = sync_project_users_batch(project_pks=[deleted_pk, groupless.pk, synced.pk])
+
+        self.assertEqual(
+            result["not_synced"],
+            {f"project #{deleted_pk}": "no longer exists", labelled(groupless): "no group"},
+        )
+        self.assertEqual(list(result["projects"]), [labelled(synced)])
+        self.assertIn("2 not synced", result["message"])
+
+    def test_batch_task_carries_on_past_a_project_whose_sync_fails(self):
+        first = make_project_with_group("first_grp")
+        second = make_project_with_group("second_grp")
+        self.put_in_group("second_grp", "jdoe01")
+
+        def fail_for_first(project_pk, client=None):
+            if project_pk == first.pk:
+                raise RuntimeError("Grouper said no")
+            return sync_project_users_from_external(project_pk, client=client)
+
+        with patch("user_management.tasks.sync_project_users_from_external", fail_for_first):
+            result = sync_project_users_batch(project_pks=[first.pk, second.pk])
+
+        self.assertEqual(result["failed"], {labelled(first): "RuntimeError: Grouper said no"})
+        self.assertEqual(result["projects"][labelled(second)]["added"], ["jdoe01"])
+
+    def test_summary_reports_projects_in_a_failed_batch_and_batches_not_heard_from(self):
+        first = make_project_with_group("first_grp")
+        second = make_project_with_group("second_grp")
+        now = timezone.now()
+        batch = "user_management.tasks.sync_project_users_batch"
+        Task.objects.create(
+            id="a" * 32,
+            name="first-batch",
+            func=batch,
+            kwargs={"project_pks": [first.pk]},
+            group="nightly",
+            started=now,
+            stopped=now,
+            success=True,
+            result={
+                "projects": {labelled(first): {"added": ["jdoe01"], "readded": [], "skipped": [], "disabled": []}},
+                "failed": {},
+                "not_synced": {"old_lab (#99)": "no group"},
+            },
+        )
+        Task.objects.create(
+            id="b" * 32,
+            name="second-batch",
+            func=batch,
+            kwargs={"project_pks": [second.pk]},
+            group="nightly",
+            started=now,
+            stopped=now + timedelta(seconds=SYNC_BATCH_TIMEOUT),
+            success=False,
+            result="Task exceeded maximum timeout value (300 seconds) : Traceback (most recent call last):\n  ...",
+        )
+
+        result = summarise_project_user_sync(sync_group="nightly", batch_count=3, waits_left=0)
+
+        self.assertEqual(result["added"], {labelled(first): ["jdoe01"]})
+        first_line = "Task exceeded maximum timeout value (300 seconds) : Traceback (most recent call last):"
+        self.assertEqual(result["failed"], {labelled(second): first_line})
+        self.assertEqual(result["batches_not_reported"], 1)
+        self.assertIn("1 project failed", result["message"])
+        self.assertEqual(result["not_synced"], {"old_lab (#99)": "no group"})
+        self.assertIn("1 project not synced", result["message"])
+        self.assertIn("1 of 3 batches didn't report", result["message"])
+
+    def test_summary_waits_for_batches_not_yet_reported(self):
+        # django-q queues a chain's next link before it saves the last one's result, so the last batch
+        # can still be unsaved when the summary starts
+        now = timezone.now()
+        Task.objects.create(
+            id="a" * 32,
+            name="first-batch",
+            func="user_management.tasks.sync_project_users_batch",
+            kwargs={"project_pks": []},
+            group="nightly",
+            started=now,
+            stopped=now,
+            success=True,
+            result={"projects": {}, "failed": {}, "not_synced": {}},
+        )
+
+        result = summarise_project_user_sync(sync_group="nightly", batch_count=2, waits_left=SUMMARY_WAITS)
+
+        self.assertTrue(result["message"].startswith("scheduled:"))
+        retry = Schedule.objects.get(func="user_management.tasks.summarise_project_user_sync")
+        # in the run's group, with its batches, not one of the scheduler's own
+        self.assertEqual(ast.literal_eval(retry.kwargs)["q_options"]["group"], "nightly")
+
+    def test_summary_told_to_wait_longer_than_it_can_retry_still_reports(self):
+        arguments = {"sync_group": "nightly", "batch_count": 1, "waits_left": SUMMARY_WAITS + 3}
+        for _ in range(SUMMARY_WAITS + 5):
+            result = summarise_project_user_sync(**arguments)
+            if not result["message"].startswith("scheduled:"):
+                break
+            # run the retry it scheduled, as the scheduler would
+            retry = Schedule.objects.filter(func="user_management.tasks.summarise_project_user_sync").latest("id")
+            arguments = ast.literal_eval(retry.kwargs)
+            arguments.pop("q_options")
+
+        self.assertEqual(result["batches_not_reported"], 1)
 
 
 class FakeConnection:

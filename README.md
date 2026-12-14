@@ -52,6 +52,23 @@ A group member is skipped, and listed in the result, when:
 - their Active Directory account is disabled (`disabled`), as it is for most people no longer at the
   institution. On a directory with no `userAccountControl` attribute, nobody counts as disabled.
 
+`sync_all_project_users_from_external()` doesn't sync the projects itself. It queues the projects that
+have a group, apart from Archived ones, in batches, as a django-q chain: one batch task at a time, each
+with its own 300-second time limit, so the queue isn't flooded and a slow batch fails only its own
+projects. A project whose sync fails is listed under `failed`, and the others carry on. The chain ends
+with `summarise_project_user_sync`, whose result has the run's `added`, `readded`, `skipped`, `disabled`
+and `failed`, per project as `<title> (#<pk>)`; `not_synced`, the projects a batch was given but didn't
+sync, with the reason (deleted, or no group any more); and `batches_not_reported`. All of the run's tasks
+share a group named `sync_all_project_users_from_external-<when it started>`. When the summary has to wait
+for a batch's result to be saved, it runs again a minute later, leaving a `scheduled:` result in the
+group, so the run's summary is the latest `summarise_project_user_sync` task there.
+
+Set the number of projects in each batch in `local_settings.py`; it must be a whole number of at least 1:
+
+```python
+USER_MANAGEMENT_SYNC_BATCH_SIZE = 25  # the default
+```
+
 ## Removing Members With Disabled Accounts
 
 `user_management.tasks.remove_disabled_project_users(apply=False, max_removals=25, project_attribute=None,

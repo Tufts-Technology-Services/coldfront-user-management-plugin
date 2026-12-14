@@ -1,6 +1,7 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+from django.core.exceptions import ImproperlyConfigured
 from django.test import TestCase, override_settings
 
 from user_management.tests.helpers import UserManagementClient
@@ -13,6 +14,7 @@ from user_management.utils import (
     _remove_user_from_group,
     add_user_to_group_set,
     remove_user_from_group_set,
+    sync_batch_size,
 )
 
 
@@ -166,3 +168,16 @@ class TestErrorCallback(TestCase):
         with patch("user_management.utils.get_client", return_value=FailingClient(member=True)):
             remove_user_from_group_set("alice", {"g1"}, error_callback=callback, callback_args=(7,))
         callback.assert_called_once_with(7)
+
+
+@pytest.mark.parametrize("size", [0, -1, "25", 2.5, None])
+def test_a_sync_batch_size_that_is_not_a_positive_whole_number_is_refused(size):
+    with override_settings(USER_MANAGEMENT_SYNC_BATCH_SIZE=size):
+        with pytest.raises(ImproperlyConfigured, match="USER_MANAGEMENT_SYNC_BATCH_SIZE"):
+            sync_batch_size()
+
+
+def test_the_sync_batch_size_is_25_unless_set():
+    assert sync_batch_size() == 25
+    with override_settings(USER_MANAGEMENT_SYNC_BATCH_SIZE=10):
+        assert sync_batch_size() == 10

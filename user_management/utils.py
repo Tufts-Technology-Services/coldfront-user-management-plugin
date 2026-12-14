@@ -6,6 +6,7 @@ from pathlib import Path
 
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.exceptions import ImproperlyConfigured
 from django.db.models import Q
 from ldap3.utils.conv import escape_filter_chars
 
@@ -52,6 +53,20 @@ def set_project_user_status_to_pending(project_user_pk):
     pending_status = ProjectUserStatusChoice.objects.get(name="Pending")
     user_obj.status = pending_status
     user_obj.save()
+
+
+def sync_batch_size() -> int:
+    """How many projects each task of the nightly sync handles: USER_MANAGEMENT_SYNC_BATCH_SIZE, 25 by default.
+
+    Raises ImproperlyConfigured for anything but a whole number of at least 1, so a bad setting fails the
+    nightly task visibly rather than syncing nothing.
+    """
+    size = getattr(settings, "USER_MANAGEMENT_SYNC_BATCH_SIZE", 25)
+    if type(size) is not int or size < 1:
+        raise ImproperlyConfigured(
+            f"USER_MANAGEMENT_SYNC_BATCH_SIZE must be a whole number of at least 1, not {size!r}"
+        )
+    return size
 
 
 def get_project_attribute_values_set(project, attribute_name):
@@ -298,6 +313,9 @@ def create_project_user_from_username(username, project, role="User", status="Ac
     pu_status = ProjectUserStatusChoice.objects.get(name=status)
     # one row per person and project: a Removed one is made current again, any other left as it is
     project_user = ProjectUser.objects.filter(user=user_obj, project=project).select_related("status").first()
+    # Race: checked, then created, without a lock. A sync of the same project running at the same moment
+    # can create the row in between; ProjectUser's unique (user, project) makes this create raise an
+    # IntegrityError then, rather than add a second row.
     if project_user is None:
         return ProjectUser.objects.create(user=user_obj, project=project, role=pu_role, status=pu_status)
     if project_user.status.name == "Removed":
