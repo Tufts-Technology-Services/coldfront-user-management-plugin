@@ -438,6 +438,22 @@ class SyncProjectUsersFromExternalTests(TestCase):
         )
         self.assertEqual(result["group"], group)
         self.assertIn("3 projects in 2 batches", result["message"])
+        # shaped like a django-q task id, which is how the task report knows a group is one run
+        self.assertRegex(group, r"^[0-9a-f]{32}$")
+
+    def test_runs_started_in_the_same_second_get_different_groups(self):
+        # each summary counts the batches in its group, so two runs sharing one would count each other's
+        make_project_with_group("first_grp")
+        started = timezone.now().replace(microsecond=0)
+
+        with (
+            patch("user_management.tasks.async_chain"),
+            patch("django.utils.timezone.now", return_value=started),
+        ):
+            first = sync_all_project_users_from_external()
+            second = sync_all_project_users_from_external()
+
+        self.assertNotEqual(first["group"], second["group"])
 
     def test_batch_task_says_why_it_did_not_sync_a_project_given_to_it(self):
         # between the run being queued and its batch running, a project can be deleted or lose its group

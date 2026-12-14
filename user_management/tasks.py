@@ -1,10 +1,10 @@
 import logging
+from uuid import uuid4
 
 from coldfront_utils.tasks import RetryLater, build_task_result, reschedulable
 from django.contrib.auth.models import User
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
-from django.utils import timezone
 from django_q.models import Task
 from django_q.tasks import async_chain
 
@@ -361,13 +361,11 @@ def sync_all_project_users_from_external():
     The batches run one after another (sync_project_users_batch), each under SYNC_BATCH_TIMEOUT, so the
     queue holds one of them at a time and a slow batch fails only its own projects. The last link,
     summarise_project_user_sync, gives the result for the whole run. The chain's group, returned here,
-    names the run.
+    names the run: a new random id for each run, shaped like a django-q task id so the task report can
+    tell it's one run, and so two runs never share it (each summary counts the batches in its group).
 
     Races and losses to know about:
 
-    - The run is named by the second it started. Two runs started in the same second would share a group,
-      and each summary would count the other's batches. The schedule runs it once a day, so only someone
-      queueing it by hand at that very second could cause this.
     - django-q carries the rest of the chain in each link's task package. If a link is lost, for instance
       when its worker is killed by a restart, the links after it are probably lost with it (inferred from
       django-q's code, not tested): those projects aren't synced that night, and no summary appears.
@@ -384,7 +382,8 @@ def sync_all_project_users_from_external():
     )
     size = utils.sync_batch_size()
     batches = [project_pks[start : start + size] for start in range(0, len(project_pks), size)]
-    group = f"sync_all_project_users_from_external-{timezone.now():%Y-%m-%dT%H%M%S}"
+    # shaped like a django-q task id (32 hex digits): the task report folds a group of that shape into one run
+    group = uuid4().hex
     chain = [
         (f"{__name__}.sync_project_users_batch", (), {"project_pks": batch, "timeout": SYNC_BATCH_TIMEOUT})
         for batch in batches

@@ -59,7 +59,8 @@ projects. A project whose sync fails is listed under `failed`, and the others ca
 with `summarise_project_user_sync`, whose result has the run's `added`, `readded`, `skipped`, `disabled`
 and `failed`, per project as `<title> (#<pk>)`; `not_synced`, the projects a batch was given but didn't
 sync, with the reason (deleted, or no group any more); and `batches_not_reported`. All of the run's tasks
-share a group named `sync_all_project_users_from_external-<when it started>`. When the summary has to wait
+share a group: a random id for that run, 32 hex digits like a django-q task id, which the scheduled task's
+result gives as `group`. When the summary has to wait
 for a batch's result to be saved, it runs again a minute later, leaving a `scheduled:` result in the
 group, so the run's summary is the latest `summarise_project_user_sync` task there.
 
