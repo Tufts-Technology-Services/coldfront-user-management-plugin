@@ -297,3 +297,19 @@ def test_setting_the_admin_group_queues_the_backfill(queued, make_project, djang
         set_project_attribute(project, ADMIN_GROUP_ATTRIBUTE_NAME, "coursegroupadmin")
 
     assert queued_calls(queued) == [("user_management.tasks.sync_project_admin_group", project.pk)]
+
+
+def test_the_syncs_are_named_and_have_no_group(queued, make_project, make_member, django_capture_on_commit_callbacks):
+    """No category group: one queued in a task goes beneath it on the task report, one queued in a request
+    heads a run of its own. The names stay, for the report's ignore rules."""
+    project = make_project(admin_group=None)
+    queued.reset_mock()
+
+    with django_capture_on_commit_callbacks(execute=True):
+        set_project_attribute(project, ADMIN_GROUP_ATTRIBUTE_NAME, "coursegroupadmin")
+        make_member(project, "mgr01", role="Manager")
+
+    assert [call.kwargs["q_options"] for call in queued.call_args_list] == [
+        {"task_name": f"sync_admin_group_{project.pk}"},
+        {"task_name": f"sync_admin_group_{project.pk}_mgr01"},
+    ]
