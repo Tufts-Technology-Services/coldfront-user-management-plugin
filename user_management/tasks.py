@@ -272,11 +272,16 @@ def remove_all_project_users_from_groups(project_pk):
     utils.remove_user_from_group_set(pi_user.username, group_diff)
 
 
-def sync_project_users_from_external(project_pk, client=None):
+def sync_project_users_from_external(project_pk, client=None, lookup=None):
     """
     Sync all users and groups with the external system. This is a potentially long-running task that should be run asynchronously.
 
     `client` is a UserManagementClient to use, so that a batch of projects can share one; by default, a new one.
+    `lookup` is a utils.DirectoryLookup to ask the directory through, so that a batch shares its connection and
+    cached answers; by default the directory is asked afresh for each person.
+
+    Group members with disabled accounts aren't made members: those already marked Removed are listed under
+    "disabled_removed", the rest under "disabled".
     """
     project = Project.objects.get(pk=project_pk)
     groups = utils.get_project_attribute_values_set(project, UNIX_GROUP_ATTRIBUTE_NAME)
@@ -309,14 +314,14 @@ def sync_project_users_from_external(project_pk, client=None):
     present = {username for username, status in memberships if status != "Removed"}
     present.add(project.pi.username)  # ensure PI is included in project users
     missing_users = usernames - present
-    added, readded, skipped, disabled = [], [], [], []
+    added, readded, skipped, disabled, disabled_removed = [], [], [], [], []
     for username in sorted(missing_users):
         logger.info(
             "User %s is a member of project group(s) but not a current project member. Making them one.",
             username,
         )
         try:
-            project_user = utils.create_project_user_from_username(username, project)
+            project_user = utils.create_project_user_from_username(username, project, lookup=lookup)
         except utils.UserNotInDirectoryError:
             # e.g. a username parsed wrongly from Grouper, or someone who has left: not a ColdFront user to make
             logger.warning("Group %s lists %s, whom the directory doesn't know. Not adding them.", group, username)
@@ -324,7 +329,8 @@ def sync_project_users_from_external(project_pk, client=None):
         except utils.UserAccountDisabledError:
             # someone no longer at the institution, still in the group: report them, don't make them a member
             logger.warning("Group %s lists %s, whose account is disabled. Not adding them.", group, username)
-            disabled.append(username)
+            # Removed ones are mostly remove_disabled_project_users' work: it leaves Grouper groups alone
+            (disabled_removed if username in removed_members else disabled).append(username)
         else:
             (readded if username in removed_members else added).append(username)
             # every Active member is a user of the project's Active allocations.
@@ -338,12 +344,14 @@ def sync_project_users_from_external(project_pk, client=None):
     return {
         "message": (
             f"Added {len(added)} and brought back {len(readded)} of group {group}'s members to {project.title}; "
-            f"skipped {len(skipped)} the directory doesn't know and {len(disabled)} with disabled accounts."
+            f"skipped {len(skipped)} the directory doesn't know and {len(disabled) + len(disabled_removed)} with "
+            f"disabled accounts ({len(disabled_removed)} already Removed)."
         ),
         "added": added,
         "readded": readded,
         "skipped": skipped,
         "disabled": disabled,
+        "disabled_removed": disabled_removed,
         "admin_group_extras": admin_group_extras,
     }
 
@@ -414,13 +422,14 @@ def sync_project_users_batch(project_pks):
     caught, and the project is listed under "failed" for that night.
     """
     client = utils.get_client()
+    lookup = utils.DirectoryLookup()
     projects, failed, not_synced = {}, {}, {}
     found = Project.objects.filter(pk__in=project_pks).order_by("pk")
     for pk in sorted(set(project_pks) - {project.pk for project in found}):
         not_synced[f"project #{pk}"] = "no longer exists"
     for project in found:
         try:
-            result = sync_project_users_from_external(project.pk, client=client)
+            result = sync_project_users_from_external(project.pk, client=client, lookup=lookup)
         except Exception as error:
             logger.exception("Syncing project %s's users from its group failed", project_label(project))
             failed[project_label(project)] = f"{type(error).__name__}: {error}"
@@ -449,9 +458,9 @@ def summarise_project_user_sync(sync_group, batch_count, waits_left=SUMMARY_WAIT
     The result of the nightly sync whose chain is `sync_group`, from its `batch_count` batches' results.
 
     Names, per project (project_label), the members added, those brought back, those skipped because the directory
-    doesn't know them, and those skipped because their accounts are disabled; projects with none are left
-    out. "failed" names each project whose sync failed, with the error, whether it failed alone or its
-    whole batch did. "not_synced" names, with the reason, each project a batch was given but didn't sync
+    doesn't know them, and those skipped because their accounts are disabled ("disabled", and "disabled_removed"
+    for those already marked Removed); projects with none are left out. "failed" names each project whose sync
+    failed, with the error, whether it failed alone or its whole batch did. "not_synced" names, with the reason, each project a batch was given but didn't sync
     (see sync_project_users_batch). "batches_not_reported" counts batches with no result, such as ones lost
     to a restart.
 
@@ -472,7 +481,7 @@ def summarise_project_user_sync(sync_group, batch_count, waits_left=SUMMARY_WAIT
     # the race above: a batch missing now may only be waiting for the monitor to save its result
     if missing > 0 and waits_left > 0:
         raise RetryLater(f"{missing} of {batch_count} batches haven't reported yet", waits_left=waits_left - 1)
-    added, readded, skipped, disabled, failed, not_synced = {}, {}, {}, {}, {}, {}
+    added, readded, skipped, disabled, disabled_removed, failed, not_synced = {}, {}, {}, {}, {}, {}, {}
     for batch in batches:
         if not batch.success:
             # a timeout or a crash: its result is the error and traceback; the first line says which
@@ -484,7 +493,13 @@ def summarise_project_user_sync(sync_group, batch_count, waits_left=SUMMARY_WAIT
         failed.update(batch.result["failed"])
         not_synced.update(batch.result["not_synced"])
         for label, result in batch.result["projects"].items():
-            for key, found in (("added", added), ("readded", readded), ("skipped", skipped), ("disabled", disabled)):
+            for key, found in (
+                ("added", added),
+                ("readded", readded),
+                ("skipped", skipped),
+                ("disabled", disabled),
+                ("disabled_removed", disabled_removed),
+            ):
                 if result.get(key):
                     found[label] = result[key]
     not_reported = max(missing, 0)
@@ -494,7 +509,9 @@ def summarise_project_user_sync(sync_group, batch_count, waits_left=SUMMARY_WAIT
 
     message = (
         f"Added {count_usernames(added)} and brought back {count_usernames(readded)} external group members across all projects; "
-        f"skipped {count_usernames(skipped)} the directory doesn't know and {count_usernames(disabled)} with disabled accounts."
+        f"skipped {count_usernames(skipped)} the directory doesn't know and "
+        f"{count_usernames(disabled) + count_usernames(disabled_removed)} with disabled accounts "
+        f"({count_usernames(disabled_removed)} already Removed)."
     )
     if failed:
         message += f" {len(failed)} project{'' if len(failed) == 1 else 's'} failed."
@@ -508,6 +525,7 @@ def summarise_project_user_sync(sync_group, batch_count, waits_left=SUMMARY_WAIT
         "readded": readded,
         "skipped": skipped,
         "disabled": disabled,
+        "disabled_removed": disabled_removed,
         "failed": failed,
         "not_synced": not_synced,
         "batches_not_reported": not_reported,

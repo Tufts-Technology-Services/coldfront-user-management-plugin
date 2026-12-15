@@ -324,8 +324,11 @@ class SyncProjectUsersFromExternalTests(TestCase):
 
         removed.refresh_from_db()
         self.assertEqual(removed.status.name, "Removed")
-        self.assertEqual(result["disabled"], ["gone01"])
+        # listed apart from disabled group members who were never members: these were removed on purpose
+        self.assertEqual(result["disabled_removed"], ["gone01"])
+        self.assertEqual(result["disabled"], [])
         self.assertEqual(result["readded"], [])
+        self.assertIn("1 with disabled accounts (1 already Removed)", result["message"])
 
     def test_a_member_pending_removal_is_left_alone(self):
         project = make_project_with_group("lab_grp")
@@ -408,7 +411,19 @@ class SyncProjectUsersFromExternalTests(TestCase):
 
         self.assertEqual(result["added"], {labelled(first): ["jdoe01"], labelled(second): ["asmith02"]})
         self.assertEqual(result["disabled"], {labelled(first): ["gone01"]})
-        self.assertIn("1 with disabled accounts", result["message"])
+        self.assertEqual(result["disabled_removed"], {})
+        self.assertIn("1 with disabled accounts (0 already Removed)", result["message"])
+
+    def test_sync_all_reports_disabled_accounts_already_removed_apart(self):
+        first = make_project_with_group("first_grp")
+        make_member(first, "gone01", status="Removed")
+        self.put_in_group("first_grp", "gone01")
+
+        result = self.run_sync_all()
+
+        self.assertEqual(result["disabled_removed"], {labelled(first): ["gone01"]})
+        self.assertEqual(result["disabled"], {})
+        self.assertIn("1 with disabled accounts (1 already Removed)", result["message"])
 
     @override_settings(USER_MANAGEMENT_SYNC_BATCH_SIZE=2)
     def test_sync_all_queues_projects_with_groups_in_batches_then_a_summary(self):
@@ -477,10 +492,10 @@ class SyncProjectUsersFromExternalTests(TestCase):
         second = make_project_with_group("second_grp")
         self.put_in_group("second_grp", "jdoe01")
 
-        def fail_for_first(project_pk, client=None):
+        def fail_for_first(project_pk, client=None, lookup=None):
             if project_pk == first.pk:
                 raise RuntimeError("Grouper said no")
-            return sync_project_users_from_external(project_pk, client=client)
+            return sync_project_users_from_external(project_pk, client=client, lookup=lookup)
 
         with patch("user_management.tasks.sync_project_users_from_external", fail_for_first):
             result = sync_project_users_batch(project_pks=[first.pk, second.pk])

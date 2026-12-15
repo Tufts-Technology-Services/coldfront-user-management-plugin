@@ -1,8 +1,10 @@
-"""Fixtures for the pytest-style tests. The older tests are Django TestCase classes and don't use these."""
+"""Fixtures for the pytest-style tests. The older tests are Django TestCase classes and don't use these, apart from
+empty_cache, which applies to every test."""
 
 from unittest.mock import patch
 
 import pytest
+from django.core.cache import cache
 
 from coldfront.core.project.models import (
     AttributeType,
@@ -72,3 +74,12 @@ def make_member(db):
         )
 
     return _make
+
+
+@pytest.fixture(autouse=True)
+def empty_cache():
+    """Django's cache emptied around each test: the nightly sync remembers directory answers in it
+    (utils.DirectoryLookup), and one test's answers mustn't reach the next."""
+    cache.clear()
+    yield
+    cache.clear()
