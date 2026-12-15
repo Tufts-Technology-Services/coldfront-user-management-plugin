@@ -106,7 +106,7 @@ def queue_project_user_admin_group_sync(project_pk, username):
         "user_management.tasks.sync_project_user_admin_group",
         project_pk,
         username,
-        q_options={"task_name": f"sync_admin_group_{project_pk}_{username}", "group": "admin_group"},
+        q_options={"task_name": f"sync_admin_group_{project_pk}_{username}"},
     )
 
 
@@ -158,7 +158,7 @@ def queue_admin_group_backfill(sender, instance, raw=False, **kwargs):
         lambda: async_task(
             "user_management.tasks.sync_project_admin_group",
             project_pk,
-            q_options={"task_name": f"sync_admin_group_{project_pk}", "group": "admin_group"},
+            q_options={"task_name": f"sync_admin_group_{project_pk}"},
         )
     )
 
