@@ -49,8 +49,11 @@ A group member is skipped, and listed in the result, when:
 
 - the directory (`LDAP_USER_SEARCH_*`) has no account for them (`skipped`), such as a username read
   wrongly from the group;
-- their Active Directory account is disabled (`disabled`), as it is for most people no longer at the
-  institution. On a directory with no `userAccountControl` attribute, nobody counts as disabled.
+- their Active Directory account is disabled, as it is for most people no longer at the institution:
+  under `disabled_removed` if their membership is marked Removed, otherwise under `disabled`. Most of the
+  Removed ones were removed by `remove_disabled_project_users` (below), which leaves Grouper groups alone,
+  so they're listed every night while they're still in the group. On a directory with no
+  `userAccountControl` attribute, nobody counts as disabled.
 
 The nightly sync remembers what the directory said about each username for an hour, in Django's cache,
 so someone in many groups is looked up once a night, and each batch asks over one LDAP connection
@@ -60,9 +63,9 @@ so someone in many groups is looked up once a night, and each batch asks over on
 have a group, apart from Archived ones, in batches, as a django-q chain: one batch task at a time, each
 with its own 300-second time limit, so the queue isn't flooded and a slow batch fails only its own
 projects. A project whose sync fails is listed under `failed`, and the others carry on. The chain ends
-with `summarise_project_user_sync`, whose result has the run's `added`, `readded`, `skipped`, `disabled`
-and `failed`, per project as `<title> (#<pk>)`; `not_synced`, the projects a batch was given but didn't
-sync, with the reason (deleted, or no group any more); and `batches_not_reported`. All of the run's tasks
+with `summarise_project_user_sync`, whose result has the run's `added`, `readded`, `skipped`, `disabled`,
+`disabled_removed` and `failed`, per project as `<title> (#<pk>)`; `not_synced`, the projects a batch was
+given but didn't sync, with the reason (deleted, or no group any more); and `batches_not_reported`. All of the run's tasks
 share a group: a random id for that run, 32 hex digits like a django-q task id, which the scheduled task's
 result gives as `group`. When the summary has to wait
 for a batch's result to be saved, it runs again a minute later, leaving a `scheduled:` result in the

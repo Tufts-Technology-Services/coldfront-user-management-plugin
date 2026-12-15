@@ -200,4 +200,4 @@ def test_a_batch_opens_one_connection_and_asks_once_for_someone_in_several_group
     assert directory.asked == ["gone01"]
     assert directory.connections == 1
     assert result["projects"][project_label(first)]["disabled"] == ["gone01"]
-    assert result["projects"][project_label(second)]["disabled"] == ["gone01"]
+    assert result["projects"][project_label(second)]["disabled_removed"] == ["gone01"]
