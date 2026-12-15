@@ -272,11 +272,13 @@ def remove_all_project_users_from_groups(project_pk):
     utils.remove_user_from_group_set(pi_user.username, group_diff)
 
 
-def sync_project_users_from_external(project_pk, client=None):
+def sync_project_users_from_external(project_pk, client=None, lookup=None):
     """
     Sync all users and groups with the external system. This is a potentially long-running task that should be run asynchronously.
 
     `client` is a UserManagementClient to use, so that a batch of projects can share one; by default, a new one.
+    `lookup` is a utils.DirectoryLookup to ask the directory through, so that a batch shares its connection and
+    cached answers; by default the directory is asked afresh for each person.
     """
     project = Project.objects.get(pk=project_pk)
     groups = utils.get_project_attribute_values_set(project, UNIX_GROUP_ATTRIBUTE_NAME)
@@ -316,7 +318,7 @@ def sync_project_users_from_external(project_pk, client=None):
             username,
         )
         try:
-            project_user = utils.create_project_user_from_username(username, project)
+            project_user = utils.create_project_user_from_username(username, project, lookup=lookup)
         except utils.UserNotInDirectoryError:
             # e.g. a username parsed wrongly from Grouper, or someone who has left: not a ColdFront user to make
             logger.warning("Group %s lists %s, whom the directory doesn't know. Not adding them.", group, username)
@@ -414,13 +416,14 @@ def sync_project_users_batch(project_pks):
     caught, and the project is listed under "failed" for that night.
     """
     client = utils.get_client()
+    lookup = utils.DirectoryLookup()
     projects, failed, not_synced = {}, {}, {}
     found = Project.objects.filter(pk__in=project_pks).order_by("pk")
     for pk in sorted(set(project_pks) - {project.pk for project in found}):
         not_synced[f"project #{pk}"] = "no longer exists"
     for project in found:
         try:
-            result = sync_project_users_from_external(project.pk, client=client)
+            result = sync_project_users_from_external(project.pk, client=client, lookup=lookup)
         except Exception as error:
             logger.exception("Syncing project %s's users from its group failed", project_label(project))
             failed[project_label(project)] = f"{type(error).__name__}: {error}"

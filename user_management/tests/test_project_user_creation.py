@@ -477,10 +477,10 @@ class SyncProjectUsersFromExternalTests(TestCase):
         second = make_project_with_group("second_grp")
         self.put_in_group("second_grp", "jdoe01")
 
-        def fail_for_first(project_pk, client=None):
+        def fail_for_first(project_pk, client=None, lookup=None):
             if project_pk == first.pk:
                 raise RuntimeError("Grouper said no")
-            return sync_project_users_from_external(project_pk, client=client)
+            return sync_project_users_from_external(project_pk, client=client, lookup=lookup)
 
         with patch("user_management.tasks.sync_project_users_from_external", fail_for_first):
             result = sync_project_users_batch(project_pks=[first.pk, second.pk])

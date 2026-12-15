@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import inspect
 import logging
@@ -6,6 +7,7 @@ from pathlib import Path
 
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured
 from django.db.models import Q
 from ldap3.utils.conv import escape_filter_chars
@@ -278,7 +280,65 @@ def disabled_directory_accounts(usernames, search=None, batch_size=100) -> set[s
     return disabled
 
 
-def create_project_user_from_username(username, project, role="User", status="Active"):
+#: directory_account_status's states: the directory has no account, has a disabled one, or an enabled one
+ACCOUNT_MISSING = "missing"
+ACCOUNT_DISABLED = "disabled"
+ACCOUNT_ENABLED = "enabled"
+
+#: How long DirectoryLookup remembers the directory's answer for a username. An hour covers a nightly run, so each
+#: person is looked up once a night however many groups they're in, and the next night asks again.
+DIRECTORY_STATUS_CACHE_SECONDS = 60 * 60
+
+
+def directory_account_status(username, search=None) -> dict:
+    """What the directory says about `username`'s account, asked now.
+
+    `{"state": ACCOUNT_MISSING}` when the directory has no account, `{"state": ACCOUNT_DISABLED}` when
+    directory_account_disabled says it's disabled, otherwise `{"state": ACCOUNT_ENABLED, "entry": {...}}`
+    with the account's `first_name`, `last_name` and `email` as strings. `search` is a bound
+    LDAPUserSearch to ask over, by default a new one.
+    """
+    search = search or LDAPUserSearch("", "")
+    results = search.search_a_user(username, "username_only")
+    if not results:
+        return {"state": ACCOUNT_MISSING}
+    if directory_account_disabled(search, username):
+        return {"state": ACCOUNT_DISABLED}
+    # plain strings, so the answer can be cached whatever the directory's values are
+    entry = {field: str(results[0].get(field) or "") for field in ("first_name", "last_name", "email")}
+    return {"state": ACCOUNT_ENABLED, "entry": entry}
+
+
+class DirectoryLookup:
+    """directory_account_status for the nightly sync: remembered in Django's cache, and over one connection.
+
+    Answers are kept for DIRECTORY_STATUS_CACHE_SECONDS in Django's cache, which on the hosts is Redis, so
+    every batch and worker of a run shares them. A username the cache doesn't have is asked over one
+    LDAPUserSearch, opened when first needed and kept for this object's life, so a batch binds once.
+
+    Not ttl_cache: its key is built from every argument, and the connection would have to be one.
+
+    Only for the nightly sync. Anywhere someone may have just had an account enabled, such as the
+    add-from-group view, ask directory_account_status, which never answers from the cache.
+    """
+
+    def __init__(self):
+        self._search = None
+
+    def account_status(self, username) -> dict:
+        """directory_account_status for `username`, from the cache when it has it."""
+        # hashed: Django warns about keys with spaces, and a username read wrongly from a group can have them
+        cache_key = "user_management:directory_account_status:" + hashlib.sha256(username.encode()).hexdigest()
+        status = cache.get(cache_key)
+        if status is None:
+            if self._search is None:
+                self._search = LDAPUserSearch("", "")
+            status = directory_account_status(username, search=self._search)
+            cache.set(cache_key, status, timeout=DIRECTORY_STATUS_CACHE_SECONDS)
+        return status
+
+
+def create_project_user_from_username(username, project, role="User", status="Active", lookup=None):
     """
     Make `username` a member of `project`, creating their ColdFront user if there isn't one yet.
 
@@ -293,20 +353,21 @@ def create_project_user_from_username(username, project, role="User", status="Ac
 
     Someone with a Removed membership of the project gets it back, with `role` and `status`: a
     project has one row per person. A membership in any other status is returned as it is.
+
+    `lookup` is a DirectoryLookup to ask the directory through, for the nightly sync; by default the
+    directory is asked now (directory_account_status).
     """
-    search = LDAPUserSearch("", "")
-    results = search.search_a_user(username, "username_only")
-    if not results:
+    account = lookup.account_status(username) if lookup else directory_account_status(username)
+    if account["state"] == ACCOUNT_MISSING:
         raise UserNotInDirectoryError(f"The directory has no account for {username}.")
-    if directory_account_disabled(search, username):
+    if account["state"] == ACCOUNT_DISABLED:
         raise UserAccountDisabledError(f"The directory has {username}'s account, but it's disabled.")
 
     user_obj, created = User.objects.get_or_create(username=username)
     if created:
-        user_info = results[0]
-        user_obj.first_name = user_info.get("first_name", "")
-        user_obj.last_name = user_info.get("last_name", "")
-        user_obj.email = user_info.get("email", "")
+        user_obj.first_name = account["entry"]["first_name"]
+        user_obj.last_name = account["entry"]["last_name"]
+        user_obj.email = account["entry"]["email"]
         user_obj.save()
 
     pu_role = ProjectUserRoleChoice.objects.get(name=role)

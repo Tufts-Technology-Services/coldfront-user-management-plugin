@@ -52,6 +52,10 @@ A group member is skipped, and listed in the result, when:
 - their Active Directory account is disabled (`disabled`), as it is for most people no longer at the
   institution. On a directory with no `userAccountControl` attribute, nobody counts as disabled.
 
+The nightly sync remembers what the directory said about each username for an hour, in Django's cache,
+so someone in many groups is looked up once a night, and each batch asks over one LDAP connection
+(`utils.DirectoryLookup`). The add-from-group view always asks the directory afresh.
+
 `sync_all_project_users_from_external()` doesn't sync the projects itself. It queues the projects that
 have a group, apart from Archived ones, in batches, as a django-q chain: one batch task at a time, each
 with its own 300-second time limit, so the queue isn't flooded and a slow batch fails only its own
