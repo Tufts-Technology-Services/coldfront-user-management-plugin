@@ -31,8 +31,8 @@ dependencies = [
 
 [project.optional-dependencies]
 ldap = [
-    "ldap3>=2.9.1",
-    "python-ldap>=3.4.8",
+    # ColdFront's own ldap extra: utils uses ColdFront's ldap_user_search, so ask for what it needs
+    "coldfront[ldap]",
 ]
 
 [dependency-groups]

@@ -166,6 +166,12 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/3b/f5/b18a751a3ee7efae296f9f6fdbba842cb001fd830a905d78652bf2be57ab/coldfront-1.1.10-py3-none-any.whl", hash = "sha256:a6912f49b5832398d4dec1c88e80a2308583390f829d8d435ba0eafa029f5cd2", size = 1150638, upload-time = "2026-10-04T03:33:27.244Z" },
 ]
 
+[package.optional-dependencies]
+ldap = [
+    { name = "django-auth-ldap" },
+    { name = "ldap3" },
+]
+
 [[package]]
 name = "coldfront-user-management-plugin"
 version = "0.0.1"
@@ -177,8 +183,7 @@ dependencies = [
 
 [package.optional-dependencies]
 ldap = [
-    { name = "ldap3" },
-    { name = "python-ldap" },
+    { name = "coldfront", extra = ["ldap"] },
 ]
 
 [package.dev-dependencies]
@@ -196,9 +201,8 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "coldfront", specifier = ">=1.1.7,<2" },
+    { name = "coldfront", extras = ["ldap"], marker = "extra == 'ldap'" },
     { name = "coldfront-utils", git = "https://github.com/Tufts-Technology-Services/coldfront-utils" },
-    { name = "ldap3", marker = "extra == 'ldap'", specifier = ">=2.9.1" },
-    { name = "python-ldap", marker = "extra == 'ldap'", specifier = ">=3.4.8" },
 ]
 provides-extras = ["ldap"]
 
@@ -265,6 +269,19 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/f3/8d/6acf296dc3bbc421d0f6b763aea6921083ae531e1c9a2b6840c1c8f3ce21/django-5.2.20.tar.gz", hash = "sha256:37a2895b4039ad388ffc8fb62603aba497b0c2fe884eb40ead3e8ad7a3ccad57", size = 10975285, upload-time = "2026-12-02T12:55:10.943Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/57/23/f91e3911198229e639be6984c690dba7aef21c05f72390ebc5d517c01f8b/django-5.2.20-py3-none-any.whl", hash = "sha256:3b06f7a4843dea6bc14e33daf2044a40dc6df8c2105765ea03a29c64b61be0e0", size = 8320051, upload-time = "2026-12-02T12:55:05.219Z" },
+]
+
+[[package]]
+name = "django-auth-ldap"
+version = "5.4.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "django" },
+    { name = "python-ldap" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/bd/3a/ff3c0ac9cd315a4b872b0c913463643ce2df1306b10db1e054136edf579a/django_auth_ldap-5.4.0.tar.gz", hash = "sha256:66740dbfba0f41ea6c030bc53974787cbc2f27ed1f3796ebf9fe0cbc9917605e", size = 56416, upload-time = "2026-10-20T21:29:07.937Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f6/95/93bf708f2cba96e5c2ab6aabc3694c7c3dbdd25df1461af2e16a09d1bce8/django_auth_ldap-5.4.0-py3-none-any.whl", hash = "sha256:8a8e38add49be404e885e94216ff8e7611e11e55bf6cb6576c3b560a6a25dc20", size = 20893, upload-time = "2026-10-20T21:29:06.383Z" },
 ]
 
 [[package]]
