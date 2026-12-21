@@ -86,7 +86,7 @@ projects that aren't Archived, with their memberships of that project's allocati
 Removed a disabled person's allocation memberships on projects they were never a member of, or were
 removed from. It sends no signal, so their Grouper groups are left alone and no ticket is filed. The
 sync above won't add them back while their accounts are disabled; if an account is enabled again and
-its owner is still in the group, the sync brings them back. The plan is `docs/disabled-accounts-plan.md`.
+its owner is still in the group, the sync brings them back.
 
 - **PIs are never removed**, only listed with their projects' enabled Managers.
 - **A removed Manager** is listed with the project's remaining enabled approvers (its PI, if
@@ -137,7 +137,7 @@ attribute type is created by this plugin's migration, named by `ADMIN_GROUP_ATTR
   `admin_group_extras`. It never makes anyone a Manager, since that role gives approver rights.
 
 ColdFront sends no signal when a role or the PI changes, so these follow saves of `ProjectUser`,
-`Project` and `ProjectAttribute`. The plan is `docs/admin-group-plan.md`.
+`Project` and `ProjectAttribute`.
 
 ## Implementing a New Client
 

@@ -88,7 +88,7 @@ def sync_project_users(sender, **kwargs):
     async_task("user_management.tasks.sync_project_users_to_allocations", allocation_pk)
 
 
-# --- the Admin Group (docs/admin-group-plan.md) ------------------------------------------------------
+# --- the Admin Group ---------------------------------------------------------------------------------
 #
 # ColdFront sends no signal when a project user's role changes or when a project's PI changes, so the
 # Admin Group follows the models' saves. Each receiver queues a task once the save has committed, and

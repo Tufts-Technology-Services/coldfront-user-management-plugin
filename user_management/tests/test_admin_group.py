@@ -1,6 +1,6 @@
 """A project's Admin Group: its PI and Active Managers are kept in it, as well as in its Group.
 
-The plan is docs/admin-group-plan.md. A project without an Admin Group attribute is left exactly as
+A project without an Admin Group attribute is left exactly as
 before.
 """
 

@@ -1,4 +1,4 @@
-"""Create the project attribute type naming a project's Admin Group (docs/admin-group-plan.md)."""
+"""Create the project attribute type naming a project's Admin Group."""
 
 from django.db import migrations
 
