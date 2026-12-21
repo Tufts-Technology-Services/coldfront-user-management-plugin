@@ -1,4 +1,4 @@
-"""remove_disabled_project_users, and the batch directory lookup it uses (docs/disabled-accounts-plan.md)."""
+"""remove_disabled_project_users, and the batch directory lookup it uses."""
 
 import re
 from types import SimpleNamespace
