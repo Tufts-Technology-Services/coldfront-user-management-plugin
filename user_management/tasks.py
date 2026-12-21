@@ -628,6 +628,133 @@ def sync_project_admin_group(project_pk):
     return {"message": message + ".", "added": added, "not_admins": not_admins}
 
 
+# --- remove_disabled_project_users' steps ----------------------------------------------------------
+
+
+def projects_with_attribute_value(projects, attribute_name, attribute_value):
+    """The projects whose attribute of that name has the value, compared ignoring case and surrounding spaces."""
+    wanted = str(attribute_value).strip().lower()
+    covered = {
+        project_pk
+        for project_pk, value in ProjectAttribute.objects.filter(
+            proj_attr_type__name=attribute_name, project__in=projects
+        ).values_list("project_id", "value")
+        if str(value).strip().lower() == wanted
+    }
+    return projects.filter(pk__in=covered)
+
+
+def stray_allocation_memberships(projects) -> list:
+    """
+    Allocation memberships on the projects, not Removed, of people never a member of the allocation's
+    project or removed from it.
+    """
+    membership = ProjectUser.objects.filter(project=OuterRef("allocation__project"), user=OuterRef("user"))
+    return list(
+        AllocationUser.objects.exclude(status__name="Removed")
+        .filter(allocation__project__in=projects)
+        .annotate(is_member=Exists(membership), removed_from_project=Exists(membership.filter(status__name="Removed")))
+        .filter(Q(is_member=False) | Q(removed_from_project=True))
+        .select_related("user", "allocation__project")
+        .order_by("allocation__project_id", "user__username", "allocation_id")
+    )
+
+
+def managers_by_project(members) -> dict[int, list[str]]:
+    """Project pk -> its Active Managers' usernames among `members`, the PI's own row aside."""
+    managers: dict[int, list[str]] = {}
+    for member in members:
+        if member.role.name == "Manager" and member.user_id != member.project.pi_id:
+            managers.setdefault(member.project_id, []).append(member.user.username)
+    return managers
+
+
+def enabled_managers_of(project, managers, disabled) -> list[str]:
+    return sorted(username for username in managers.get(project.pk, []) if username not in disabled)
+
+
+def describe_membership(project, username) -> dict:
+    return {"project_pk": project.pk, "project": project.title, "username": username}
+
+
+def describe_leaving_members(leaving, managers, disabled) -> tuple[list, list, list]:
+    """
+    (members removed, Managers removed, projects without an approver) for the result. A removed
+    Manager is listed with the project's remaining enabled approvers: its enabled Managers, and its PI
+    if enabled. A project left with none is listed once.
+    """
+    members_removed, managers_removed, projects_without_approver = [], [], []
+    for member in leaving:
+        project = member.project
+        if member.role.name != "Manager":
+            members_removed.append(describe_membership(project, member.user.username))
+            continue
+        remaining = enabled_managers_of(project, managers, disabled)
+        if project.pi.username not in disabled:
+            remaining = sorted(set(remaining) | {project.pi.username})
+        managers_removed.append(
+            {**describe_membership(project, member.user.username), "remaining_approvers": remaining}
+        )
+        without = {"project_pk": project.pk, "project": project.title}
+        if not remaining and without not in projects_without_approver:
+            projects_without_approver.append(without)
+    return members_removed, managers_removed, projects_without_approver
+
+
+def describe_disabled_pis(projects, managers, disabled) -> list[dict]:
+    """The projects whose PIs are disabled, each with its enabled Managers."""
+    return [
+        {
+            **describe_membership(project, project.pi.username),
+            "enabled_managers": enabled_managers_of(project, managers, disabled),
+        }
+        for project in projects
+        if project.pi.username in disabled
+    ]
+
+
+def disabled_strays_by_project_user(strays, disabled) -> dict:
+    """(project, username) -> [AllocationUser], for the strays whose accounts are disabled."""
+    groups: dict = {}
+    for stray in strays:
+        if stray.user.username in disabled:
+            groups.setdefault((stray.allocation.project, stray.user.username), []).append(stray)
+    return groups
+
+
+def mark_memberships_removed(leaving, stray_groups) -> None:
+    """
+    Mark Removed each leaving project membership, with its allocation memberships, and each group of
+    stray allocation memberships. Each is saved one at a time, so history records it, and each
+    person's changes on a project are one transaction.
+    """
+    removed = ProjectUserStatusChoice.objects.get_or_create(name="Removed")[0]
+    allocation_removed = AllocationUserStatusChoice.objects.get_or_create(name="Removed")[0]
+    for member in leaving:
+        with transaction.atomic():
+            member.status = removed
+            member.save()
+            for allocation_user in AllocationUser.objects.filter(
+                allocation__project=member.project, user=member.user
+            ).exclude(status__name="Removed"):
+                allocation_user.status = allocation_removed
+                allocation_user.save()
+    for group in stray_groups:
+        with transaction.atomic():
+            for allocation_user in group:
+                allocation_user.status = allocation_removed
+                allocation_user.save()
+
+
+def disabled_removal_outcome(apply, held, removal_count, max_removals, summary) -> tuple[str, str]:
+    """The task result's (state, reason)."""
+    if not apply:
+        return "dry run", summary
+    if held:
+        return "held", f"{removal_count} removals is more than max_removals ({max_removals}), so none made: {summary}"
+    return "removed", summary
+
+
 def remove_disabled_project_users(apply=False, max_removals=25, project_attribute=None, project_attribute_value=None):
     """Mark Removed the project memberships of people whose directory accounts are disabled.
 
@@ -648,117 +775,52 @@ def remove_disabled_project_users(apply=False, max_removals=25, project_attribut
 
     The result's keys are read by other plugins (tufts_local's alerts), so keep them: see the README.
     """
+    # gather
     live_projects = Project.objects.exclude(status__name="Archived")
     scope = None
     if project_attribute is not None:
         scope = {"project_attribute": project_attribute, "project_attribute_value": project_attribute_value}
-        wanted = str(project_attribute_value).strip().lower()
-        covered = {
-            project_pk
-            for project_pk, value in ProjectAttribute.objects.filter(
-                proj_attr_type__name=project_attribute, project__in=live_projects
-            ).values_list("project_id", "value")
-            if str(value).strip().lower() == wanted
-        }
-        live_projects = live_projects.filter(pk__in=covered)
+        live_projects = projects_with_attribute_value(live_projects, project_attribute, project_attribute_value)
     members = list(
         ProjectUser.objects.filter(status__name="Active", project__in=live_projects)
         .select_related("user", "role", "project")
         .order_by("project_id", "user__username")
     )
     projects = list(live_projects.select_related("pi").order_by("pk"))
-    # allocation memberships, not Removed, of people never a member of the allocation's project or removed from it
-    membership = ProjectUser.objects.filter(project=OuterRef("allocation__project"), user=OuterRef("user"))
-    strays = list(
-        AllocationUser.objects.exclude(status__name="Removed")
-        .filter(allocation__project__in=live_projects)
-        .annotate(is_member=Exists(membership), removed_from_project=Exists(membership.filter(status__name="Removed")))
-        .filter(Q(is_member=False) | Q(removed_from_project=True))
-        .select_related("user", "allocation__project")
-        .order_by("allocation__project_id", "user__username", "allocation_id")
+    strays = stray_allocation_memberships(live_projects)
+    disabled = utils.disabled_directory_accounts(
+        {member.user.username for member in members}
+        | {project.pi.username for project in projects}
+        | {stray.user.username for stray in strays}
     )
 
-    usernames = {member.user.username for member in members}
-    usernames |= {project.pi.username for project in projects}
-    usernames |= {stray.user.username for stray in strays}
-    disabled = utils.disabled_directory_accounts(usernames)
-
-    managers = {}  # project pk -> its Active Managers' usernames, the PI's own row aside
-    for member in members:
-        if member.role.name == "Manager" and member.user_id != member.project.pi_id:
-            managers.setdefault(member.project_id, []).append(member.user.username)
-
-    def enabled_managers(project):
-        return sorted(username for username in managers.get(project.pk, []) if username not in disabled)
-
-    def described(project, username):
-        return {"project_pk": project.pk, "project": project.title, "username": username}
-
+    # classify
+    managers = managers_by_project(members)
     leaving = [
         member for member in members if member.user.username in disabled and member.user_id != member.project.pi_id
     ]
-    members_removed, managers_removed, projects_without_approver = [], [], []
-    for member in leaving:
-        project = member.project
-        if member.role.name != "Manager":
-            members_removed.append(described(project, member.user.username))
-            continue
-        remaining = enabled_managers(project)
-        if project.pi.username not in disabled:
-            remaining = sorted(set(remaining) | {project.pi.username})
-        managers_removed.append({**described(project, member.user.username), "remaining_approvers": remaining})
-        without = {"project_pk": project.pk, "project": project.title}
-        if not remaining and without not in projects_without_approver:
-            projects_without_approver.append(without)
-
-    disabled_pis = [
-        {**described(project, project.pi.username), "enabled_managers": enabled_managers(project)}
-        for project in projects
-        if project.pi.username in disabled
-    ]
-
-    stray_groups = {}  # (project, username) -> [AllocationUser]
-    for stray in strays:
-        if stray.user.username in disabled:
-            stray_groups.setdefault((stray.allocation.project, stray.user.username), []).append(stray)
+    members_removed, managers_removed, projects_without_approver = describe_leaving_members(leaving, managers, disabled)
+    disabled_pis = describe_disabled_pis(projects, managers, disabled)
+    stray_groups = disabled_strays_by_project_user(strays, disabled)
     allocation_memberships_removed = [
-        {**described(project, username), "allocations": [stray.allocation_id for stray in group]}
+        {**describe_membership(project, username), "allocations": [stray.allocation_id for stray in group]}
         for (project, username), group in stray_groups.items()
     ]
 
+    # apply
     removal_count = len(leaving) + len(stray_groups)
     held = removal_count > max_removals
     applied = apply and not held
     if applied:
-        removed = ProjectUserStatusChoice.objects.get_or_create(name="Removed")[0]
-        allocation_removed = AllocationUserStatusChoice.objects.get_or_create(name="Removed")[0]
-        for member in leaving:
-            with transaction.atomic():
-                member.status = removed
-                member.save()
-                for allocation_user in AllocationUser.objects.filter(
-                    allocation__project=member.project, user=member.user
-                ).exclude(status__name="Removed"):
-                    allocation_user.status = allocation_removed
-                    allocation_user.save()
-        for group in stray_groups.values():
-            with transaction.atomic():
-                for allocation_user in group:
-                    allocation_user.status = allocation_removed
-                    allocation_user.save()
+        mark_memberships_removed(leaving, stray_groups.values())
 
-    reason = (
+    # report
+    summary = (
         f"{len(members_removed)} members and {len(managers_removed)} Managers with disabled accounts, and "
         f"{len(allocation_memberships_removed)} stray allocation memberships; {len(disabled_pis)} projects with "
         f"disabled PIs, {len(projects_without_approver)} left without an enabled approver"
     )
-    if not apply:
-        state = "dry run"
-    elif held:
-        state = "held"
-        reason = f"{removal_count} removals is more than max_removals ({max_removals}), so none made: {reason}"
-    else:
-        state = "removed"
+    state, reason = disabled_removal_outcome(apply, held, removal_count, max_removals, summary)
     logger.info(f"remove_disabled_project_users {state}: {reason}")
     return build_task_result(
         state,
