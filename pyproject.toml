@@ -31,8 +31,8 @@ dependencies = [
 
 [project.optional-dependencies]
 ldap = [
-    "django-auth-ldap>=5.1.0",
-    "ldap3>=2.9.1",
+    # ColdFront's own ldap extra: utils uses ColdFront's ldap_user_search, so ask for what it needs
+    "coldfront[ldap]",
 ]
 
 [dependency-groups]
