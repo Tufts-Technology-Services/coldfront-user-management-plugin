@@ -453,7 +453,7 @@ def sync_project_users_batch(project_pks):
 # The retry runs in the run's group: without a group in its q_options, django-q's scheduler would give it
 # one of its own, and the run's final summary would be missing from the run's group.
 @reschedulable(retries=SUMMARY_WAITS, wait=1, q_options=lambda sync_group, **_: {"group": sync_group})
-def summarise_project_user_sync(sync_group, batch_count, waits_left=SUMMARY_WAITS):
+def summarise_project_user_sync(sync_group, batch_count, waits_left=SUMMARY_WAITS):  # noqa: C901 - to split: move building the message out
     """
     The result of the nightly sync whose chain is `sync_group`, from its `batch_count` batches' results.
 
