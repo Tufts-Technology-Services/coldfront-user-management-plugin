@@ -70,7 +70,11 @@ indent-width = 4
 target-version = "py312"  # the oldest Python in requires-python
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I", "S308", "S113"]
+select = ["E4", "E7", "E9", "F", "I", "S308", "S113", "C90"]  # C90: function complexity (mccabe)
+
+[tool.ruff.lint.mccabe]
+# a function over this is split, or marked `# noqa: C901 - <why>`; the noqa list is the to-do list
+max-complexity = 9
 
 [tool.ruff.lint.isort]
 # coldfront's imports get a section of their own, between third-party and this package's

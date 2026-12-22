@@ -101,7 +101,7 @@ def _remove_user_from_group(user: str, group: str, client: UserManagementClient)
     client.remove_user_from_group(user, group)
 
 
-def add_user_to_group_set(user: str, groups: set[str], error_callback=None, callback_args=None) -> None:
+def add_user_to_group_set(user: str, groups: set[str], error_callback=None, callback_args=None) -> None:  # noqa: C901 - to split: two ifs for the message, not four
     client = get_client()
     # validate that groups is a set
     if not isinstance(groups, set):
