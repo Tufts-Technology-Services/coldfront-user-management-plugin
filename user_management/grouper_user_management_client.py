@@ -14,6 +14,8 @@ class UserManagementClient:
         try:
             grouper_client = importlib.import_module("grouper_client")
             self.client = grouper_client.GrouperClient(*self.get_config().values())
+            # requests' errors are OSErrors; the library's own, such as for a missing group, aren't
+            self.request_errors = (OSError, grouper_client.GrouperError)
         except Exception as e:
             raise ImportError("Grouper client library is not installed. Please install it.") from e
 
@@ -47,39 +49,45 @@ class UserManagementClient:
         try:
             r = self.client.add_members_to_group(group, [user])
             logger.debug("Grouper add_members_to_group response: %s", r)
-            return True
-        except IOError as e:
+        except self.request_errors as e:
             logger.error("Failed to add user %s to group %s: %s", user, group, e)
             return False
+        if r["not_found"]:
+            logger.error("Failed to add user %s to group %s: Grouper can't find the user", user, group)
+            return False
+        return True
 
     def remove_user_from_group(self, user, group):
         try:
             r = self.client.remove_members_from_group(group, [user])
             logger.debug("Grouper remove_members_from_group response: %s", r)
-            return True
-        except IOError as e:
+        except self.request_errors as e:
             logger.error("Failed to remove user %s from group %s: %s", user, group, e)
             return False
+        if r["in_nested_group"]:
+            logger.error("User %s is still in group %s, through a group nested in it", user, group)
+            return False
+        return True
 
     def user_in_group(self, user, group):
         try:
             # the plugin's interface is (user, group); grouper_client's is (group_name, username)
             return self.client.is_user_in_group(group, user)
-        except IOError as e:
+        except self.request_errors as e:
             logger.error("Failed to check if user %s is in group %s: %s", user, group, e)
             return False
 
     def group_exists(self, group):
         try:
             return self.client.group_exists(group)
-        except IOError as e:
+        except self.request_errors as e:
             logger.error("Failed to check if group %s exists: %s", group, e)
             return False
 
     def get_group_members(self, group):
         try:
-            return self.client.get_group_members(group).values()
-        except IOError as e:
+            return self.client.get_group_members(group)
+        except self.request_errors as e:
             logger.error("Failed to get members of group %s: %s", group, e)
             return []
 
@@ -87,6 +95,6 @@ class UserManagementClient:
         try:
             self.client.create_group(group)
             return True
-        except IOError as e:
+        except self.request_errors as e:
             logger.error("Failed to create group %s: %s", group, e)
             return False
